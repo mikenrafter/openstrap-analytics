@@ -126,9 +126,13 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'found.energy',
     kind: GroupKind.foundation,
-    counter: 2,
+    counter: 3,
     members: ['Calories.dailyEnergy'],
-    api: ['Calories.minuteEnergy', 'Calories.estimateBoutCalories'],
+    api: [
+      'Calories.minuteEnergy',
+      'Calories.estimateBoutCalories',
+      'Calories.dayEnergyPlausible',
+    ],
     files: ['lib/src/onehz/workout/calories.dart'],
   ),
   GroupDecl(
@@ -145,13 +149,14 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'sleep.stage',
     kind: GroupKind.algorithm,
-    counter: 4,
+    counter: 5,
     members: ['segmentSleep', 'stageMinuteRanges', 'cardioStager'],
     api: [
       'SleepSegmentation.unobservedWindow',
       'computeNightBaselines',
       'hmm628Stages',
       'hmm628IsDegenerate',
+      'SleepStageAnalyzer.viterbiDecode',
       'resetCardioObservations',
       'takeCardioObservations',
       'detectSleepCycles',
@@ -190,6 +195,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/sleep/cardio_stager.dart',
       'lib/src/onehz/sleep/cycles.dart',
       'lib/src/onehz/sleep/epoch_rows.dart',
+      'lib/src/onehz/sleep/hmm_stager.dart',
       'lib/src/onehz/sleep/hr_fallback.dart',
       'lib/src/onehz/sleep/hypnogram.dart',
       'lib/src/onehz/sleep/hypnogram_aggregator.dart',
@@ -203,7 +209,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'hrv.freq',
     kind: GroupKind.algorithm,
-    counter: 2,
+    counter: 3, // 3: low-HR RMSSD gate reads an unbroken stream (abstention)
     members: ['hrvFreq'],
     api: [
       'nightHrvShape',
@@ -318,7 +324,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'readiness.stress_illness',
     kind: GroupKind.algorithm,
-    counter: 1,
+    counter: 2,
     members: ['readinessComposite', 'baevskyStressIndex', 'illnessCusum'],
     api: [
       'readinessLnRmssd',
@@ -332,6 +338,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'multivariateAnomaly',
       'overreachingConjunction',
       'tempIllnessFlag',
+      'lutealFlags',
     ],
     deps: [
       'found.core',
@@ -359,6 +366,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/incremental_core.dart',
       'lib/src/onehz/wellness/anomaly.dart',
       'lib/src/onehz/wellness/changepoint.dart',
+      'lib/src/onehz/wellness/cycle_lengths.dart',
       'lib/src/onehz/wellness/readiness_composite.dart',
       'lib/src/onehz/wellness/temp_circadian.dart',
       'lib/src/onehz/wellness/temp_health.dart',
@@ -367,7 +375,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'activity.load',
     kind: GroupKind.algorithm,
-    counter: 2,
+    counter: 3,
     members: ['banisterTrimp', 'dailyActiveMinutes', 'strainScore'],
     api: [
       'IncrementalMinuteMetrics',
@@ -379,6 +387,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'netTrimpAboveQuiet',
       'dailyQuietWakingHrr',
       'personalQuietWakingHrr',
+      'steadyRestingHr',
       'dailyDynSummary',
       'personalDynFloorFromDailySummaries',
       'shouldRefreezeFloor',

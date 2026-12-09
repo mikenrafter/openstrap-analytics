@@ -16,8 +16,12 @@ List<int> _doubleBytes(double? value) => value == null
 void _exact(MinuteMetrics actual, List<int> keys, List<double> hr,
     List<double?> cadence, {bool series = false, double? rhr = 54}) {
   final trimp = banisterTrimp(hr, restingHr: rhr, maxHr: 190, sex: Sex.male);
-  final strain = strainScoreMetric(trimp.value,
-      wakeMinutes: hr.length.toDouble(), quietHrr: .12, quietSettled: false);
+  final strain = strainScoreFromSeries(hr,
+      restingHr: rhr,
+      maxHr: 190,
+      quietHrr: .12,
+      sex: Sex.male,
+      quietSettled: false);
   expect(jsonEncode(actual.trimp.toJson()), jsonEncode(trimp.toJson()));
   expect(_doubleBytes(actual.trimp.value), _doubleBytes(trimp.value));
   expect(jsonEncode(actual.strain.toJson()), jsonEncode(strain.toJson()));

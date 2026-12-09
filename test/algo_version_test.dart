@@ -5,17 +5,21 @@ import 'package:test/test.dart';
 
 void main() {
   test('merged output revisions move their owning groups', () {
-    const changed = {
-      'found.core', // Lomb-Scargle first-sample origin.
-      'found.rr_correction', // Artifact-run cap, already bumped.
-      'found.energy', // Floor negative adjusted minutes in hourly energy.
-      'sleep.stage', // Already bumped; also owns adopted HRV staging paths.
-      'hrv.freq', // HRV aggregator rounding and invalid-time abstention.
-      'night.rhythm', // Cosinor/circadian and gap-aware irregular screening.
-      'activity.load', // TRIMP, CTL/ATL and time-in-zone aggregation.
-    };
-    expect({for (final g in kAnalyticsGroupRegistry.groups)
-      if (g.counter != 1) g.id: g.counter},
-      {for (final id in changed) id: id == 'sleep.stage' ? 4 : 2});
+    expect(
+      {
+        for (final g in kAnalyticsGroupRegistry.groups)
+          if (g.counter != 1) g.id: g.counter,
+      },
+      const {
+        'found.core': 2, // Lomb–Scargle sample origin.
+        'found.rr_correction': 2, // Artifact-run cap.
+        'found.energy': 3, // Minute energy floor and implausible-day abstention.
+        'sleep.stage': 5, // Fork staging, wake rules, HR fallback and session HRV.
+        'hrv.freq': 3, // HRV aggregation and the low-HR RMSSD second look.
+        'night.rhythm': 2, // Circadian and gap-aware irregular screening.
+        'readiness.stress_illness': 2, // Anomaly gap carry and cycle cap.
+        'activity.load': 3, // Load aggregation and guarded per-minute strain.
+      },
+    );
   });
 }
