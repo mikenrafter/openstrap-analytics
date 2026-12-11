@@ -115,7 +115,9 @@ void main() {
         ...clean,
         ...List.generate(120, (_) => observation(hr, 300, enmo: 0.01)),
       ];
-      expect(calibrated().viterbiDecode(contaminated).take(120), expected);
+      final decoded = calibrated().viterbiDecode(contaminated);
+      expect(decoded.take(120), expected);
+      expect(decoded.skip(120), everyElement(expected.last));
     }
     final lost = [
       ...clean,
