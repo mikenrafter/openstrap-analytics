@@ -67,6 +67,19 @@ class SleepStageAnalyzer {
   double? enmoMedianNight;
   double? skinTempMedianNight;
 
+  double? _decoderHrMin;
+  double? _decoderRmssdMean;
+  double? get _decodeHr => _decoderHrMin == null
+      ? null
+      : hrMin7d == null
+          ? _decoderHrMin
+          : (_decoderHrMin! + hrMin7d!) / 2;
+  double? get _decodeRmssd => _decoderRmssdMean == null
+      ? null
+      : rmssdMean7d == null
+          ? _decoderRmssdMean
+          : (_decoderRmssdMean! + rmssdMean7d!) / 2;
+
   // THREE-LEVEL self-calibration (per user, across nights):
   //  - nightly baseline (computeBaseline, first 120 min) — primary, always there
   //  - 7-day rolling baseline — smooths single restless nights out
@@ -168,13 +181,21 @@ class SleepStageAnalyzer {
       1.0 / (1.0 + exp(-(x - center) / scale));
 
   void computeBaseline(List<Map<String, dynamic>> first120minData) {
-    if (first120minData.isEmpty) return;
-    final hrs = first120minData
+    hrMinNight = rmssdMeanNight = enmoMedianNight = skinTempMedianNight = null;
+    final cardiac = first120minData.where((e) {
+      final h = (e['hr'] as num?)?.toDouble();
+      final r = (e['rmssd'] as num?)?.toDouble();
+      // Unvalidated paired-artifact heuristic from the experimental HMM port.
+      // Exclude both channels; high HR or high RMSSD alone is not rejected.
+      return e['isContactLost'] != true &&
+          !(_plausibleHr(h) && _plausibleRmssd(r) && h! > 100 && r! > 100);
+    }).toList();
+    final hrs = cardiac
         .map((d) => (d['hr'] as num?)?.toDouble())
         .where(_plausibleHr)
         .cast<double>()
         .toList();
-    final rmssds = first120minData
+    final rmssds = cardiac
         .map((d) => (d['rmssd'] as num?)?.toDouble())
         .where(_plausibleRmssd)
         .cast<double>()
@@ -241,10 +262,11 @@ class SleepStageAnalyzer {
     double enmo = -1.0, // -1 = absent (see viterbiDecode)
     double skinTemp = 0.0,
     bool isContactLost = false,
+    double wakeGate = 1.0,
   }) {
     if (isContactLost ||
-        effectiveHrMin == null ||
-        effectiveRmssdMean == null) {
+        _decodeHr == null ||
+        _decodeRmssd == null) {
       return log(0.25);
     }
     if (!_plausibleHr(hr) || !_plausibleRmssd(rmssd)) {
@@ -266,8 +288,8 @@ class SleepStageAnalyzer {
       }
     }
 
-    final hrNorm = hr / effectiveHrMin!;
-    final rmssdNorm = rmssd / effectiveRmssdMean!;
+    final hrNorm = hr / _decodeHr!;
+    final rmssdNorm = rmssd / _decodeRmssd!;
     // Motion relative to the night's own median (robust for restless
     // sleepers). Absent ENMO (0 sentinel) = NO evidence either way: wake
     // factor 0 (does not boost wake), sleep factor 1.0 (does not penalise).
@@ -320,6 +342,7 @@ class SleepStageAnalyzer {
         prob = 0.4 * (0.5 + 0.5 * motionSleep);
         break;
     }
+    if (state == SleepState.wake) prob *= wakeGate;
     return log(max(0.01, prob));
   }
 
@@ -327,12 +350,31 @@ class SleepStageAnalyzer {
   /// baseline, or no usable HR/RR AND no motion).
   bool _unmeasured(double hr, double rmssd, double enmo, bool contactLost) =>
       contactLost ||
-      effectiveHrMin == null ||
-      effectiveRmssdMean == null ||
+      _decodeHr == null ||
+      _decodeRmssd == null ||
       ((!_plausibleHr(hr) || !_plausibleRmssd(rmssd)) && enmo < 0);
 
+  /// Decode consecutive 30-second epochs, including gaps as unmeasured rows.
+  /// Cardiac decoder baselines use the entire supplied session, separately from
+  /// opening-window metadata and hybrid calibration. Empty means abstain:
+  /// callers must retain their default staging.
+  /// This includes absent/thin input and a >=60-minute measured path with >=90%
+  /// in one stage. These are unvalidated engineering guards, not PSG criteria.
   List<SleepState> viterbiDecode(List<Map<String, dynamic>> nightData) {
+    _decoderHrMin = _decoderRmssdMean = null;
     if (nightData.isEmpty) return [];
+    final cardiac = SleepStageAnalyzer()..computeBaseline(nightData);
+    _decoderHrMin = cardiac.hrMinNight;
+    _decoderRmssdMean = cardiac.rmssdMeanNight;
+    final measured = [for (final e in nightData)
+      e['isContactLost'] != true &&
+      _plausibleHr((e['hr'] as num?)?.toDouble()) &&
+      _plausibleRmssd((e['rmssd'] as num?)?.toDouble())];
+    final count = measured.where((m) => m).length;
+    // Like cardio's coverage floor, sparse measurements carry no night estimate.
+    if (_decodeHr == null || _decodeRmssd == null ||
+        count < 2 || count * 2 < nightData.length) return [];
+    final gates = _motionGates(nightData);
 
     final T = nightData.length;
     final states = HMMConfig.states;
@@ -350,7 +392,8 @@ class SleepStageAnalyzer {
           _getEmissionLogProb(state, hr, rmssd,
               enmo: (nightData[0]['enmo'] as num?)?.toDouble() ?? -1.0,
               skinTemp: (nightData[0]['skin_temp'] as num?)?.toDouble() ?? 0.0,
-              isContactLost: nightData[0]['isContactLost'] == true);
+              isContactLost: nightData[0]['isContactLost'] == true,
+              wakeGate: gates[0]);
     }
 
     for (var t = 1; t < T; t++) {
@@ -372,7 +415,8 @@ class SleepStageAnalyzer {
         final nextState = states[j];
         final emission =
             _getEmissionLogProb(nextState, hr, rmssd,
-                enmo: enmo, skinTemp: skinTemp, isContactLost: contactLost);
+                enmo: enmo, skinTemp: skinTemp, isContactLost: contactLost,
+                wakeGate: gates[t]);
         var maxLogProb = double.negativeInfinity;
         var bestPrevState = 0;
         for (var i = 0; i < N; i++) {
@@ -409,6 +453,38 @@ class SleepStageAnalyzer {
       currentStateIndex = backpointer[t][currentStateIndex];
       result[t - 1] = states[currentStateIndex];
     }
+    if (count >= 120) {
+      final counts = List<int>.filled(N, 0);
+      for (var t = 0; t < T; t++) {
+        if (measured[t]) counts[result[t].index]++;
+      }
+      if (counts.any((n) => n * 10 >= count * 9)) return [];
+    }
     return result;
+  }
+
+  // Adapt the donor's +/-5-minute movement-density rule to the hybrid ENMO
+  // channel. Movement uses the existing sleep-penalty centre (4x baseline,
+  // divisor floored at .005 g). Unknown motion never means still. The 25%
+  // density and .05 multiplier are unvalidated engineering choices.
+  List<double> _motionGates(List<Map<String, dynamic>> epochs) {
+    final known = List<int>.filled(epochs.length + 1, 0);
+    final moved = List<int>.filled(epochs.length + 1, 0);
+    final threshold = 4 * max(effectiveEnmoMedian ?? 0, .005);
+    final observed = <bool>[];
+    for (var i = 0; i < epochs.length; i++) {
+      final e = (epochs[i]['enmo'] as num?)?.toDouble();
+      final hasMotion = e != null && e.isFinite && e >= 0 &&
+          epochs[i]['isContactLost'] != true;
+      observed.add(hasMotion);
+      known[i + 1] = known[i] + (hasMotion ? 1 : 0);
+      moved[i + 1] = moved[i] + (hasMotion && e >= threshold ? 1 : 0);
+    }
+    return List.generate(epochs.length, (i) {
+      final lo = max(0, i - 10), hi = min(epochs.length, i + 11);
+      final knownCount = known[hi] - known[lo];
+      final movedCount = moved[hi] - moved[lo];
+      return !observed[i] || movedCount * 4 >= knownCount ? 1.0 : .05;
+    });
   }
 }

@@ -3,8 +3,8 @@ import 'dart:math' as math;
 import 'package:openstrap_analytics/onehz.dart';
 import 'hmm_nights.dart';
 
-List<double> rmssdPerSecond(List<double> nn, List<double> nnT, List<int> ts,
-    int windowSec) {
+List<double> rmssdPerSecond(
+    List<double> nn, List<double> nnT, List<int> ts, int windowSec) {
   final out = List<double>.filled(ts.length, 0.0);
   var lo = 0, hi = 0;
   for (var i = 0; i < ts.length; i++) {
@@ -41,16 +41,33 @@ List<String?>? classify(List<Map<String, dynamic>> data,
   final idx = <int, int>{};
   for (var i = 0; i < data.length; i++) {
     final k = idx.putIfAbsent(epochOf[i], () {
-      eps.add({'hr': 0.0, 'rmssd': 0.0, 'enmo': 0.0, 'skin_temp': 0.0,
-        'nh': 0, 'nr': 0, 'ne': 0});
+      eps.add({
+        'hr': 0.0,
+        'rmssd': 0.0,
+        'enmo': 0.0,
+        'skin_temp': 0.0,
+        'nh': 0,
+        'nr': 0,
+        'ne': 0
+      });
       return eps.length - 1;
     });
     final e = eps[k];
-    final hr = data[i]['hr'] as double, r = data[i]['rmssd'] as double,
+    final hr = data[i]['hr'] as double,
+        r = data[i]['rmssd'] as double,
         en = data[i]['enmo'] as double;
-    if (hr > 30 && hr < 200) { e['hr'] += hr; e['nh']++; }
-    if (r > 0 && r < 500) { e['rmssd'] += r; e['nr']++; }
-    if (en >= 0) { e['enmo'] += en; e['ne']++; }
+    if (hr > 30 && hr < 200) {
+      e['hr'] += hr;
+      e['nh']++;
+    }
+    if (r > 0 && r < 500) {
+      e['rmssd'] += r;
+      e['nr']++;
+    }
+    if (en >= 0) {
+      e['enmo'] += en;
+      e['ne']++;
+    }
   }
   for (final e in eps) {
     e['hr'] = e['nh'] == 0 ? 0.0 : e['hr'] / e['nh'];
@@ -70,13 +87,16 @@ List<String?>? classify(List<Map<String, dynamic>> data,
     for (var i = 0; i < data.length; i++)
       () {
         final e = eps[idx[epochOf[i]]!];
-        return (e['nh'] == 0 || e['nr'] == 0) ? null : lab(st[idx[epochOf[i]]!]);
+        return (e['nh'] == 0 || e['nr'] == 0)
+            ? null
+            : lab(st[idx[epochOf[i]]!]);
       }()
   ];
 }
 
 List<String> restage(Night n, List<String> shipped,
-    {required bool wholeNight, required bool wakeRule,
+    {required bool wholeNight,
+    required bool wakeRule,
     List<double> rhrHistory = const []}) {
   final len = shipped.length;
   final hrAt = List<double>.filled(len, 0), enAt = List<double>.filled(len, -1);
@@ -90,7 +110,8 @@ List<String> restage(Night n, List<String> shipped,
   final c = correctRr(n.rr, rrTsMs: n.rrTs);
   final e0 = n.rrTs.first - n.rr.first;
   final nnT = [for (final t in c.nnTimesMs) t + e0];
-  final rm = rmssdPerSecond(c.nn, nnT, [for (var i = 0; i < len; i++) t0 + i], 60);
+  final rm =
+      rmssdPerSecond(c.nn, nnT, [for (var i = 0; i < len; i++) t0 + i], 60);
   final labels = classify([
     for (var i = 0; i < len; i++)
       {
@@ -118,7 +139,10 @@ List<String> restage(Night n, List<String> shipped,
   }
   var i = 0;
   while (i < len) {
-    if (m[i] != 'wake') { i++; continue; }
+    if (m[i] != 'wake') {
+      i++;
+      continue;
+    }
     var j = i;
     while (j < len && m[j] == 'wake') j++;
     var decoded = true;
@@ -133,4 +157,3 @@ List<String> restage(Night n, List<String> shipped,
   }
   return m;
 }
-

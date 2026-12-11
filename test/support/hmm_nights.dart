@@ -39,16 +39,23 @@ Night fixture(String root) {
     rrTs.add(t0 * 1000.0 + double.parse(p[0]));
     rr.add(double.parse(p[1]));
   }
-  return Night('fixture 2026-07 (real, anonymised)', accel, hr, rr, rrTs,
-      last + 1);
+  return Night(
+      'fixture 2026-07 (real, anonymised)', accel, hr, rr, rrTs, last + 1);
 }
 
 /// Still wrist all night; HR [hiBpm] for the first [hiHours], then [loBpm].
-Night synth(String name, {required double hiBpm, required double hiHours,
-    required double loBpm, int hours = 8, int seed = 11, double rrJit = 30}) {
+Night synth(String name,
+    {required double hiBpm,
+    required double hiHours,
+    required double loBpm,
+    int hours = 8,
+    int seed = 11,
+    double rrJit = 30}) {
   final r = math.Random(seed);
   final span = hours * 3600;
-  final accel = <AccelSample>[], hr = <double>[], rr = <double>[],
+  final accel = <AccelSample>[],
+      hr = <double>[],
+      rr = <double>[],
       rrTs = <double>[];
   for (var k = 0; k < span; k++) {
     final base = k < hiHours * 3600 ? hiBpm : loBpm;
@@ -67,7 +74,6 @@ List<Night> allNights(String root) => [
       synth('S1 still, HR 74 for 3 h then 58 (upstream test night)',
           hiBpm: 74, hiHours: 3, loBpm: 58),
       synth('S2 still, HR 68 all night', hiBpm: 68, hiHours: 8, loBpm: 68),
-      synth('S3 still, HR 72 for 6 h then 60', hiBpm: 72, hiHours: 6,
-          loBpm: 60),
+      synth('S3 still, HR 72 for 6 h then 60',
+          hiBpm: 72, hiHours: 6, loBpm: 60),
     ];
-
