@@ -94,10 +94,8 @@ List<String?>? classify(List<Map<String, dynamic>> data,
   ];
 }
 
-List<String> restage(Night n, List<String> shipped,
-    {required bool wholeNight,
-    required bool wakeRule,
-    List<double> rhrHistory = const []}) {
+List<String?>? decodeNight(Night n, List<String> shipped,
+    {required bool wholeNight, List<double> rhrHistory = const []}) {
   final len = shipped.length;
   final hrAt = List<double>.filled(len, 0), enAt = List<double>.filled(len, -1);
   for (var i = 0; i < n.hr.length && i < len; i++) {
@@ -112,7 +110,7 @@ List<String> restage(Night n, List<String> shipped,
   final nnT = [for (final t in c.nnTimesMs) t + e0];
   final rm =
       rmssdPerSecond(c.nn, nnT, [for (var i = 0; i < len; i++) t0 + i], 60);
-  final labels = classify([
+  return classify([
     for (var i = 0; i < len; i++)
       {
         'ts': t0 + i,
@@ -122,6 +120,15 @@ List<String> restage(Night n, List<String> shipped,
         'skin_temp': 0.0,
       }
   ], wholeNight: wholeNight, rhrHistory: rhrHistory);
+}
+
+List<String> restage(Night n, List<String> shipped,
+    {required bool wholeNight,
+    required bool wakeRule,
+    List<double> rhrHistory = const []}) {
+  final len = shipped.length;
+  final labels = decodeNight(n, shipped,
+      wholeNight: wholeNight, rhrHistory: rhrHistory);
   if (labels == null) return shipped;
   final m = [
     for (var i = 0; i < len; i++)

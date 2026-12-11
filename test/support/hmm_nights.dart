@@ -77,3 +77,22 @@ List<Night> allNights(String root) => [
       synth('S3 still, HR 72 for 6 h then 60',
           hiBpm: 72, hiHours: 6, loBpm: 60),
     ];
+
+// Scripted early deep bouts, later REM, and a moving wake; not PSG truth.
+List<Map<String, dynamic>> normalEpochs() => List.generate(960, (i) {
+  final minute = i / 2;
+  final deep = (minute >= 25 && minute < 65) ||
+      (minute >= 110 && minute < 150) ||
+      (minute >= 195 && minute < 225);
+  final rem = (minute >= 80 && minute < 100) ||
+      (minute >= 165 && minute < 185) ||
+      (minute >= 270 && minute < 300) ||
+      (minute >= 390 && minute < 435);
+  final wake = minute >= 320 && minute < 325;
+  final drift = 10 * i / 960;
+  return {
+    'hr': (wake ? 95.0 : deep ? 57.0 : rem ? 75.0 : 68.0) - drift,
+    'rmssd': (wake ? 15.0 : deep ? 85.0 : rem ? 65.0 : 40.0) + 5 * i / 960,
+    'enmo': wake ? 0.4 : 0.01,
+  };
+});

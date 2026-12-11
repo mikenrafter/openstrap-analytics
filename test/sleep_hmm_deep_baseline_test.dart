@@ -19,6 +19,7 @@ void main() {
         rrMs: n.rr,
         rrTsMs: n.rrTs,
         forcedWindow: (onsetSec: t0, offsetSec: t0 + n.span)).stages4;
+    expect(decodeNight(n, shipped, wholeNight: false), isNotNull);
     final stages = restage(n, shipped, wholeNight: false, wakeRule: true);
     expect(stages.sublist(4 * 3600).where((s) => s == 'deep').length,
         lessThan(2 * 3600),
@@ -43,19 +44,37 @@ void main() {
     expect(differentOnset.viterbiDecode(night), expected);
   });
 
-  // why: whole-session p10 alone regressed fixture sleep by over 200 minutes.
-  // catches: lower the baseline without suppressing still-wrist wake emissions.
-  test('fixture total sleep does not fall below the shipped HMM', () {
+  // why: lowering HR calibration erased deep while fallback hid the regression.
+  // catches: the old deep center, an always-empty decoder, or an ungated wake.
+  test('fixture retains deep without fallback or hours of late deep', () {
     final n = fixture('.');
     final shipped = segmentSleep(n.accel, n.hr,
-        rrMs: n.rr,
-        rrTsMs: n.rrTs,
+        rrMs: n.rr, rrTsMs: n.rrTs,
         forcedWindow: (onsetSec: t0, offsetSec: t0 + n.span)).stages4;
-    final stages = restage(n, shipped, wholeNight: false, wakeRule: false);
-    // Upstream 19128fa replay labels all 32,041 fixture seconds asleep.
-    expect(stages.where((s) => s != 'wake' && s != 'unobserved').length,
-        greaterThanOrEqualTo(32041));
-    expect(stages.where((s) => s == 'unobserved'), isEmpty);
+    for (final history in [<double>[], List<double>.filled(22, 54)]) {
+      final decoded = decodeNight(n, shipped,
+          wholeNight: false, rhrHistory: history);
+      expect(decoded, isNotNull, reason: 'must exercise HMM, not fallback');
+      final stages = decoded!;
+      expect(stages.where((s) => s == 'deep').length,
+          greaterThanOrEqualTo(5 * 60));
+      expect(stages.skip(stages.length ~/ 2).where((s) => s == 'deep').length,
+          lessThan(120 * 60));
+      // 500 min tolerates legitimate wake; baseline-only gave ~309 min.
+      expect(stages.where((s) => s != null && s != 'wake').length,
+          greaterThanOrEqualTo(500 * 60));
+    }
+  });
+
+  // why: restoring fixture deep must preserve early-weighted multi-cycle deep.
+  // catches: zero deep or deep accumulating in the later half of a normal night.
+  test('normal multi-cycle night retains early deep directly in Viterbi', () {
+    final stages = calibrated().viterbiDecode(normalEpochs());
+    expect(stages, hasLength(960));
+    final deep = stages.where((s) => s == SleepState.nremDeep).length;
+    expect(deep, greaterThanOrEqualTo(30));
+    expect(stages.skip(480).where((s) => s == SleepState.nremDeep).length * 2,
+        lessThan(deep));
   });
 
   // why: an all-light night carries no stage information, so retain cardio.
@@ -81,31 +100,78 @@ void main() {
     expect(calibrated().viterbiDecode(night(-1)), contains(SleepState.wake));
   });
 
-  // why: paired high HR/RMSSD artifacts must not contaminate either baseline.
-  // catches: include suspect paired readings or contact-loss rows in calibration.
-  test('decoder ignores suspect readings and contact loss in its baseline', () {
-    final clean = [
-      ...List.generate(20, (_) => observation(55, 45, enmo: 0.01)),
-      ...List.generate(20, (_) => observation(70, 30, enmo: 0.4)),
-      ...List.generate(20, (_) => observation(55, 45, enmo: 0.01)),
-    ];
-    final contaminated = [
-      ...clean,
-      ...List.generate(60, (_) => observation(140, 300, enmo: 0.01)),
-    ];
-    final a = calibrated();
-    final expected = a.viterbiDecode(clean);
-    expect(expected, contains(SleepState.wake));
-    final dirty = SleepStageAnalyzer()..computeBaseline(contaminated);
-    expect(dirty.hrMinNight, 55);
-    expect(dirty.rmssdMeanNight, 40);
-    expect(dirty.viterbiDecode(contaminated).take(60), expected);
+  // why: paired artifacts must not change real stage decisions or count as REM.
+  // catches: baseline-only rejection or limiting rejection to plausible channels.
+  test('paired artifacts leave clean Viterbi stages unchanged', () {
+    final clean = normalEpochs().take(120).toList();
+    final expected = calibrated().viterbiDecode(clean);
+    expect(expected, contains(SleepState.nremDeep));
+    for (final hr in [140.0, 210.0]) {
+      final contaminated = [
+        ...clean,
+        ...List.generate(120, (_) => observation(hr, 300, enmo: 0.01)),
+      ];
+      expect(calibrated().viterbiDecode(contaminated).take(120), expected);
+    }
     final lost = [
       ...clean,
-      ...List.generate(
-          60, (_) => {...observation(35, 450), 'isContactLost': true}),
+      ...List.generate(120,
+          (_) => {...observation(35, 450), 'isContactLost': true}),
     ];
-    expect(calibrated().viterbiDecode(lost).take(60), expected);
+    expect(calibrated().viterbiDecode(lost).take(120), expected);
+  });
+
+  // why: either high cardiac channel alone can be a valid measurement.
+  // catches: rejecting HR >100 OR RMSSD >100 rather than their conjunction.
+  test('single-channel high readings remain eligible', () {
+    for (final sample in [observation(140, 45), observation(55, 150)]) {
+      expect(calibrated().viterbiDecode(List.generate(60, (_) => sample)),
+          hasLength(60));
+    }
+  });
+
+  // why: artifact/contact-loss rows must not inflate the 50% coverage floor.
+  // catches: counting paired artifacts as measured or a strict 50% comparison.
+  test('coverage boundary and unusable nights abstain', () {
+    for (final count in [59, 60]) {
+      final night = [
+        ...List.generate(count, (_) => observation(55, 45)),
+        ...List.generate(120 - count, (_) => <String, dynamic>{}),
+      ];
+      expect(calibrated().viterbiDecode(night),
+          count == 59 ? isEmpty : hasLength(120));
+    }
+    for (final unusable in [
+      observation(140, 150),
+      {...observation(55, 45), 'isContactLost': true},
+    ]) {
+      expect(calibrated().viterbiDecode(List.generate(120, (_) => unusable)),
+          isEmpty);
+      expect(calibrated().viterbiDecode([
+        observation(55, 45), observation(55, 45),
+        ...List.generate(58, (_) => unusable),
+        ...List.generate(60, (_) => <String, dynamic>{}),
+      ]), isEmpty);
+    }
+  });
+
+  // why: the measured-path degeneracy cutoff is inclusive at exactly 90%.
+  // catches: a >90% cutoff or counting unmeasured gaps in its denominator.
+  test('degeneracy boundary distinguishes 89 percent from 90 percent', () {
+    // With strong motion these runs decode exactly as light and wake.
+    for (final wakeCount in [22, 20]) {
+      final night = [
+        ...List.generate(200 - wakeCount,
+            (_) => observation(55, 45, enmo: 0.01)),
+        ...List.generate(wakeCount,
+            (_) => observation(95, 15, enmo: 0.4)),
+      ];
+      final decoded = calibrated().viterbiDecode(night);
+      expect(decoded, wakeCount == 22 ? hasLength(200) : isEmpty);
+      if (wakeCount == 22) {
+        expect(decoded.where((s) => s == SleepState.wake), hasLength(22));
+      }
+    }
   });
 
   // why: missing input and sparse observations cannot acquire labels from history.
