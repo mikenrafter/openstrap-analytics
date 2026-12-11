@@ -177,6 +177,9 @@ class SleepStageAnalyzer {
   // would push the decoder towards wake.
   static bool _plausibleHr(double? h) => h != null && h.isFinite && h > 30.0 && h < 200.0;
   static bool _plausibleRmssd(double? r) => r != null && r.isFinite && r > 0.0 && r < 500.0;
+  static bool _pairedArtifact(double? hr, double? rmssd) =>
+      hr != null && hr.isFinite && rmssd != null && rmssd.isFinite &&
+      hr > 100 && rmssd > 100;
   static double _sigmoid(double x, double center, double scale) =>
       1.0 / (1.0 + exp(-(x - center) / scale));
 
@@ -188,7 +191,7 @@ class SleepStageAnalyzer {
       // Unvalidated paired-artifact heuristic from the experimental HMM port.
       // Exclude both channels; high HR or high RMSSD alone is not rejected.
       return e['isContactLost'] != true &&
-          !(_plausibleHr(h) && _plausibleRmssd(r) && h! > 100 && r! > 100);
+          !_pairedArtifact(h, r);
     }).toList();
     final hrs = cardiac
         .map((d) => (d['hr'] as num?)?.toDouble())
@@ -201,10 +204,12 @@ class SleepStageAnalyzer {
         .cast<double>()
         .toList();
     final enmos = first120minData
+        .where((e) => e['isContactLost'] != true)
         .map((d) => (d['enmo'] as num?)?.toDouble() ?? -1.0)
         .where((e) => e.isFinite && e >= 0.0)
         .toList();
     final temps = first120minData
+        .where((e) => e['isContactLost'] != true)
         .map((d) => (d['skin_temp'] as num?)?.toDouble() ?? 0.0)
         .where((t) => t.isFinite && t > 0.0)
         .toList();
@@ -264,7 +269,7 @@ class SleepStageAnalyzer {
     bool isContactLost = false,
     double wakeGate = 1.0,
   }) {
-    if (isContactLost ||
+    if (isContactLost || _pairedArtifact(hr, rmssd) ||
         _decodeHr == null ||
         _decodeRmssd == null) {
       return log(0.25);
@@ -329,7 +334,9 @@ class SleepStageAnalyzer {
                 (1.0 - hrOnlyWake);
         break;
       case SleepState.nremDeep:
-        prob = (1.0 - _sigmoid(hrNorm, 1.0, 0.05)) *
+        // Whole-session p10 is near the nightly floor, not the onset floor;
+        // a center above 1 keeps deep reachable (sleep_hmm_deep_baseline_test).
+        prob = (1.0 - _sigmoid(hrNorm, 1.08, 0.05)) *
             _sigmoid(rmssdNorm, 1.1, 0.05) *
             motionSleep;
         break;
@@ -349,7 +356,7 @@ class SleepStageAnalyzer {
   /// True when the emission carries no information at all (contact lost, no
   /// baseline, or no usable HR/RR AND no motion).
   bool _unmeasured(double hr, double rmssd, double enmo, bool contactLost) =>
-      contactLost ||
+      contactLost || _pairedArtifact(hr, rmssd) ||
       _decodeHr == null ||
       _decodeRmssd == null ||
       ((!_plausibleHr(hr) || !_plausibleRmssd(rmssd)) && enmo < 0);
@@ -368,6 +375,8 @@ class SleepStageAnalyzer {
     _decoderRmssdMean = cardiac.rmssdMeanNight;
     final measured = [for (final e in nightData)
       e['isContactLost'] != true &&
+      !_pairedArtifact((e['hr'] as num?)?.toDouble(),
+          (e['rmssd'] as num?)?.toDouble()) &&
       _plausibleHr((e['hr'] as num?)?.toDouble()) &&
       _plausibleRmssd((e['rmssd'] as num?)?.toDouble())];
     final count = measured.where((m) => m).length;
@@ -468,6 +477,7 @@ class SleepStageAnalyzer {
   // divisor floored at .005 g). Unknown motion never means still. The 25%
   // density and .05 multiplier are unvalidated engineering choices.
   List<double> _motionGates(List<Map<String, dynamic>> epochs) {
+    if (effectiveEnmoMedian == null) return List.filled(epochs.length, 1.0);
     final known = List<int>.filled(epochs.length + 1, 0);
     final moved = List<int>.filled(epochs.length + 1, 0);
     final threshold = 4 * max(effectiveEnmoMedian ?? 0, .005);

@@ -127,8 +127,8 @@ List<String> restage(Night n, List<String> shipped,
     required bool wakeRule,
     List<double> rhrHistory = const []}) {
   final len = shipped.length;
-  final labels = decodeNight(n, shipped,
-      wholeNight: wholeNight, rhrHistory: rhrHistory);
+  final labels =
+      decodeNight(n, shipped, wholeNight: wholeNight, rhrHistory: rhrHistory);
   if (labels == null) return shipped;
   final m = [
     for (var i = 0; i < len; i++)

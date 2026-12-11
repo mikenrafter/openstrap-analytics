@@ -33,7 +33,7 @@ void main() {
     final night = [
       ...List.generate(20, (_) => observation(55, 45, enmo: 0.01)),
       ...List.generate(20, (_) => observation(70, 30, enmo: 0.4)),
-      ...List.generate(20, (_) => observation(55, 45, enmo: 0.01)),
+      ...List.generate(20, (_) => observation(65, 70, enmo: 0.01)),
     ];
     final onset = calibrated();
     final differentOnset = SleepStageAnalyzer()
@@ -49,11 +49,12 @@ void main() {
   test('fixture retains deep without fallback or hours of late deep', () {
     final n = fixture('.');
     final shipped = segmentSleep(n.accel, n.hr,
-        rrMs: n.rr, rrTsMs: n.rrTs,
+        rrMs: n.rr,
+        rrTsMs: n.rrTs,
         forcedWindow: (onsetSec: t0, offsetSec: t0 + n.span)).stages4;
     for (final history in [<double>[], List<double>.filled(22, 54)]) {
-      final decoded = decodeNight(n, shipped,
-          wholeNight: false, rhrHistory: history);
+      final decoded =
+          decodeNight(n, shipped, wholeNight: false, rhrHistory: history);
       expect(decoded, isNotNull, reason: 'must exercise HMM, not fallback');
       final stages = decoded!;
       expect(stages.where((s) => s == 'deep').length,
@@ -98,6 +99,9 @@ void main() {
         isNot(contains(SleepState.wake)));
     expect(calibrated().viterbiDecode(night(0.4)), contains(SleepState.wake));
     expect(calibrated().viterbiDecode(night(-1)), contains(SleepState.wake));
+    // Without motion calibration, neither emissions nor gates use motion.
+    expect(SleepStageAnalyzer().viterbiDecode(night(0.01)),
+        SleepStageAnalyzer().viterbiDecode(night(-1)));
   });
 
   // why: paired artifacts must not change real stage decisions or count as REM.
@@ -115,8 +119,8 @@ void main() {
     }
     final lost = [
       ...clean,
-      ...List.generate(120,
-          (_) => {...observation(35, 450), 'isContactLost': true}),
+      ...List.generate(
+          120, (_) => {...observation(35, 450), 'isContactLost': true}),
     ];
     expect(calibrated().viterbiDecode(lost).take(120), expected);
   });
@@ -147,11 +151,14 @@ void main() {
     ]) {
       expect(calibrated().viterbiDecode(List.generate(120, (_) => unusable)),
           isEmpty);
-      expect(calibrated().viterbiDecode([
-        observation(55, 45), observation(55, 45),
-        ...List.generate(58, (_) => unusable),
-        ...List.generate(60, (_) => <String, dynamic>{}),
-      ]), isEmpty);
+      expect(
+          calibrated().viterbiDecode([
+            observation(55, 45),
+            observation(55, 45),
+            ...List.generate(58, (_) => unusable),
+            ...List.generate(60, (_) => <String, dynamic>{}),
+          ]),
+          isEmpty);
     }
   });
 
@@ -161,16 +168,14 @@ void main() {
     // With strong motion these runs decode exactly as light and wake.
     for (final wakeCount in [22, 20]) {
       final night = [
-        ...List.generate(200 - wakeCount,
-            (_) => observation(55, 45, enmo: 0.01)),
-        ...List.generate(wakeCount,
-            (_) => observation(95, 15, enmo: 0.4)),
+        ...List.generate(
+            200 - wakeCount, (_) => observation(55, 45, enmo: 0.01)),
+        ...List.generate(wakeCount, (_) => observation(95, 15, enmo: 0.4)),
       ];
       final decoded = calibrated().viterbiDecode(night);
       expect(decoded, wakeCount == 22 ? hasLength(200) : isEmpty);
-      if (wakeCount == 22) {
-        expect(decoded.where((s) => s == SleepState.wake), hasLength(22));
-      }
+      expect(decoded.where((s) => s == SleepState.wake),
+          wakeCount == 22 ? hasLength(22) : isEmpty);
     }
   });
 
@@ -189,5 +194,27 @@ void main() {
         isEmpty);
     expect(a.viterbiDecode(List.generate(60, (_) => observation(55, 45))),
         hasLength(60));
+    a.computeBaseline([
+      {
+        ...observation(55, 45, enmo: 0.1),
+        'skin_temp': 3200.0,
+        'isContactLost': true,
+      }
+    ]);
+    expect([
+      a.hrMinNight,
+      a.rmssdMeanNight,
+      a.enmoMedianNight,
+      a.skinTempMedianNight
+    ], everyElement(isNull));
+    a.computeBaseline([observation(55, 45, enmo: 0.1)]);
+    expect(a.enmoMedianNight, isNotNull);
+    a.computeBaseline([]);
+    expect([
+      a.hrMinNight,
+      a.rmssdMeanNight,
+      a.enmoMedianNight,
+      a.skinTempMedianNight
+    ], everyElement(isNull));
   });
 }

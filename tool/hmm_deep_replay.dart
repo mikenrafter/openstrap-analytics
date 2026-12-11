@@ -20,6 +20,9 @@ void main(List<String> args) {
       print(jsonEncode({
         'night': n.name,
         'history': history.length,
+        'fallback':
+            decodeNight(n, shipped, wholeNight: false, rhrHistory: history) ==
+                null,
         'seconds': {
           for (final label in ['wake', 'light', 'deep', 'rem', 'unobserved'])
             label: staged.where((s) => s == label).length
