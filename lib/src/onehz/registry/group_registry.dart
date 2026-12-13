@@ -137,9 +137,10 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'sleep.stage',
     kind: GroupKind.algorithm,
-    counter: 3, // 3: session avgHrv follows the low-HR RMSSD gate's second look
+    counter: 4, // 4: explicit retrospective wake sensitivity and continuity
     members: ['segmentSleep', 'stageMinuteRanges', 'cardioStager'],
     api: [
+      'bridgeBriefWake',
       'resetCardioObservations',
       'takeCardioObservations',
       'detectSleepCycles',
@@ -175,6 +176,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/sleep/band_offset.dart',
       'lib/src/onehz/sleep/cardio_row_cache.dart',
       'lib/src/onehz/sleep/cardio_stager.dart',
+      'lib/src/onehz/sleep/stager_tuning.dart',
       'lib/src/onehz/sleep/cycles.dart',
       'lib/src/onehz/sleep/epoch_rows.dart',
       'lib/src/onehz/sleep/hr_fallback.dart',
@@ -276,6 +278,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/sleep/band_offset.dart',
       'lib/src/onehz/sleep/cardio_row_cache.dart',
       'lib/src/onehz/sleep/cardio_stager.dart',
+      'lib/src/onehz/sleep/stager_tuning.dart',
       'lib/src/onehz/sleep/hypnogram.dart',
       'lib/src/onehz/sleep/hypnogram_aggregator.dart',
       'lib/src/onehz/motion/orientation.dart',
