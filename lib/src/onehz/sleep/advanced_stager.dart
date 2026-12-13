@@ -40,6 +40,7 @@ import '../../aggregate/aggregator.dart';
 import '../types.dart';
 import '../util.dart';
 import '../clinical/hrv_time.dart';
+import 'stager_tuning.dart';
 import 'cardio_stager.dart' show cardioStager, minHrCoverage;
 import 'cardio_row_cache.dart';
 import 'accounting.dart' show SleepStage;
@@ -241,6 +242,7 @@ class AdvancedSleepStager {
     int Function(int tsSec)? tzOffsetResolver,
     StagingMethod method = StagingMethod.cardio,
     CardioRowCache? rowCache,
+    StagerTuning tuning = const StagerTuning.standard(),
     List<List<int>> wristOff = const [], // each [start,end]
     List<List<int>> bandSleepState = const [], // each [ts,state]
   }) {
@@ -314,7 +316,7 @@ class AdvancedSleepStager {
 
       final stages = switch (method) {
         StagingMethod.cardio =>
-          _stageSessionCardio(p.start, p.end, grav, hrS, rrS, rowCache),
+          _stageSessionCardio(p.start, p.end, grav, hrS, rrS, rowCache, tuning),
         StagingMethod.v2 => _stageSessionV2(p.start, p.end, grav, hrS, rrS),
         StagingMethod.v1 => _stageSession(p.start, p.end, grav, hrS, rrS, respS),
       };
@@ -372,10 +374,11 @@ class AdvancedSleepStager {
     List<RespTs> resp = const [],
     StagingMethod method = StagingMethod.cardio,
     CardioRowCache? rowCache,
+    StagerTuning tuning = const StagerTuning.standard(),
   }) {
     final stages = switch (method) {
       StagingMethod.cardio =>
-        _stageSessionCardio(startSec, endSec, gravity, hr, rr, rowCache),
+        _stageSessionCardio(startSec, endSec, gravity, hr, rr, rowCache, tuning),
       StagingMethod.v2 => _stageSessionV2(startSec, endSec, gravity, hr, rr),
       StagingMethod.v1 => _stageSession(startSec, endSec, gravity, hr, rr, resp),
     };
@@ -398,10 +401,11 @@ class AdvancedSleepStager {
     List<RespTs> resp = const [],
     int tzOffsetSec = 0,
     StagingMethod method = StagingMethod.cardio,
+    StagerTuning tuning = const StagerTuning.standard(),
   }) {
     const inputs = ['accel_1hz', 'hr_1hz', 'rr_ms'];
     final sessions = detectSleep(gravity, hr,
-        rr: rr, resp: resp, tzOffsetSec: tzOffsetSec, method: method);
+        rr: rr, resp: resp, tzOffsetSec: tzOffsetSec, method: method, tuning: tuning);
     if (sessions.isEmpty) {
       return const Metric<SleepSession>.absent(
         tier: Tier.estimate,
@@ -1395,7 +1399,7 @@ class AdvancedSleepStager {
   /// `segmentSleep` would see it as observed and publish it as measured WASO.
   static List<StageSegment> _stageSessionCardio(int start, int end,
       List<GravTs> grav, List<HrTs> hr, List<RrTs> rr,
-      [CardioRowCache? rowCache]) {
+      [CardioRowCache? rowCache, StagerTuning tuning = const StagerTuning.standard()]) {
     final span = end - start;
     if (span <= 0) return const <StageSegment>[];
     final epSec = epochS.round();
@@ -1499,6 +1503,7 @@ class AdvancedSleepStager {
         rrTsMs: rrTsMs,
         runStarts: runStarts,
         rowCache: rowCache,
+        tuning: tuning,
       );
       final stages = result.base.stages;
       // Empty = cardioStager abstained: everything stays 'unobserved'.

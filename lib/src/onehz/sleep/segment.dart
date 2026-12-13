@@ -38,6 +38,7 @@
 // [SleepSegmentation.absenceReason] set where the cause is known. Never
 // fabricated. Stages are tier ESTIMATE (3-class autonomic, not PSG).
 
+import 'stager_tuning.dart';
 import 'dart:math' as math;
 import '../types.dart';
 import '../util.dart';
@@ -453,6 +454,7 @@ SleepSegmentation segmentSleep(
   /// [kUnfinishedNightEdgeSec].
   bool recordContinues = false,
   CardioRowCache? rowCache,
+  StagerTuning tuning = const StagerTuning.standard(),
 }) {
   final n = math.min(accel.length, hr1hz.length);
   // A forced window (manual entry / user confirmation, Approach 1) is asserted
@@ -521,7 +523,7 @@ SleepSegmentation segmentSleep(
     // Stage the user-asserted window directly — no detection, no gates.
     final session =
         AdvancedSleepStager.stageWindow(onsetSec, offsetSec, grav, hr,
-            rr: rr, rowCache: rowCache);
+            rr: rr, rowCache: rowCache, tuning: tuning);
     chosen = _SleepGroup(
       sessions: [session],
       start: onsetSec,
@@ -535,6 +537,7 @@ SleepSegmentation segmentSleep(
       rr: rr,
       tzOffsetResolver: tzAt,
       rowCache: rowCache,
+      tuning: tuning,
     );
     if (sessions.isEmpty) return SleepSegmentation.absent;
 

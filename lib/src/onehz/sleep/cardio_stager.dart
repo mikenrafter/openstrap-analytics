@@ -83,6 +83,7 @@ import '../types.dart';
 import 'cardio_row_cache.dart';
 import '../util.dart';
 import 'accounting.dart' show SleepStage;
+import 'stager_tuning.dart';
 import 'stager.dart' show StagerResult, consolidateSleepStages;
 
 /// Result: the standard [StagerResult] (W/NREM/REM) + a per-epoch deep flag
@@ -432,6 +433,7 @@ CardioStagerResult cardioStager(
   double remScoreCut = _remScoreCut,
   double deepScoreCut = _deepScoreCut,
   CardioRowCache? rowCache,
+  StagerTuning tuning = const StagerTuning.standard(),
 }) {
   final features = cardioEpochFeatures(
     hr1hz,
@@ -451,6 +453,11 @@ CardioStagerResult cardioStager(
   final lastMs = n > 0 ? accel[n - 1].tsMs : double.nan;
   return classifyCardioEpochs(
     features,
+    tuning: tuning,
+    observedEpochs: tuning.briefWakeBridgeMin == 0 ? null : [for (var e = 0; e < features.length; e++)
+      List.generate(perEpoch, (k) => e * perEpoch + k).every((i) =>
+        i < n && hr1hz[i].isFinite && hr1hz[i] > 0 && accel[i].valid &&
+        (i == 0 || ((accel[i].tsMs - accel[i-1].tsMs) / 1000 - (cadence ?? 1)).abs() < .001))],
     epochSec: epochSec,
     startTsSec: firstMs.isFinite ? (firstMs / 1000).floor() : null,
     endTsSec: lastMs.isFinite ? (lastMs / 1000).ceil() : null,
@@ -1014,8 +1021,65 @@ void _removeEpochSorted(List<double> sorted, double value) {
 /// (the previous-epoch big-move test, the mode filter, Webster continuity,
 /// consolidation, the short-deep merge) stays inside one run, so nothing is
 /// bridged across time nobody recorded.
+/// [observedEpochs] supplies stricter coverage than the finite-HR row default.
+/// Callers aggregating partial epochs must supply it before enabling bridging.
+/// Raw [cardioStager] and [EpochRows] supply complete-epoch coverage themselves.
 CardioStagerResult classifyCardioEpochs(
   CardioEpochFeatures f, {
+  int epochSec = _epochSec,
+  int? startTsSec,
+  int? endTsSec,
+  List<int> segmentStarts = const [],
+  List<bool>? observedEpochs,
+  SleepUserProfile? userProfile,
+  double remScoreCut = _remScoreCut,
+  double deepScoreCut = _deepScoreCut,
+  StagerTuning tuning = const StagerTuning.standard(),
+}) {
+  CardioStagerResult classify(StagerTuning config, bool record) =>
+      _classifyCardioEpochs(f, epochSec: epochSec, startTsSec: startTsSec,
+        endTsSec: endTsSec, segmentStarts: segmentStarts,
+        userProfile: userProfile, remScoreCut: remScoreCut,
+        deepScoreCut: deepScoreCut, tuning: config, recordObservation: record);
+  final result = classify(tuning, true);
+  if (result.base.stages.isEmpty ||
+      (tuning.wakeSensitivity == WakeSensitivity.standard &&
+       tuning.briefWakeBridgeMin == 0)) return result;
+  final stages = List<SleepStage>.of(result.base.stages);
+  final deep = List<bool>.of(result.deepFlag);
+  if (tuning.wakeSensitivity == WakeSensitivity.lower) {
+    final standard = classify(const StagerTuning.standard(), false);
+    // Continuity passes can move bout edges. Lower may only remove wake from
+    // the standard result, including after those passes [stager_tuning_test].
+    for (var i = 0; i < stages.length; i++) {
+      if (stages[i] == SleepStage.wake &&
+          standard.base.stages[i] != SleepStage.wake) {
+        stages[i] = standard.base.stages[i];
+        deep[i] = standard.deepFlag[i];
+      }
+    }
+  }
+  final observed = observedEpochs ?? [for (final hr in f.hr) hr.isFinite];
+  final bridged = bridgeBriefWake(
+    [for (var i = 0; i < stages.length; i++) (stages[i], deep[i])],
+    isWake: (s) => s.$1 == SleepStage.wake,
+    observed: observed, epochSec: epochSec,
+    maxMinutes: tuning.briefWakeBridgeMin, segmentStarts: segmentStarts);
+  final labels = [for (final s in bridged) s.$1];
+  final count = labels.length;
+  double percent(SleepStage stage) =>
+      100 * labels.where((s) => s == stage).length / count;
+  return CardioStagerResult(StagerResult(stages: labels, epochSec: epochSec,
+    wakePct: percent(SleepStage.wake), nremPct: percent(SleepStage.nrem),
+    remPct: percent(SleepStage.rem)), [for (final s in bridged) s.$2],
+    result.confidence, remScores: result.remScores,
+    deepScores: result.deepScores, hrCovered: result.hrCovered);
+}
+
+CardioStagerResult _classifyCardioEpochs(
+  CardioEpochFeatures f, {
+  StagerTuning tuning = const StagerTuning.standard(),
+  bool recordObservation = true,
   int epochSec = _epochSec,
   int? startTsSec,
   int? endTsSec,
@@ -1086,7 +1150,7 @@ CardioStagerResult classifyCardioEpochs(
   // for the WAKE decision — a much higher bar than `still` so normal in-sleep
   // repositioning (which the van-Hees window already certified as sleep) is NOT
   // mistaken for wake.
-  final bigMoveCut = blendP(motMed + 5.0 * motMad, profile?.enmoMoveCut);
+  final bigMoveCut = blendP(motMed + (tuning.wakeSensitivity == WakeSensitivity.lower ? 7.0 : 5.0) * motMad, profile?.enmoMoveCut);
   bool bigMove(int e) => motUsable && motion[e] > bigMoveCut;
 
   final sleepHr = <double>[
@@ -1141,7 +1205,8 @@ CardioStagerResult classifyCardioEpochs(
   // median already fixed for the arousal gate above.
   const int _hrWinEpochs = 180; // 90 min half-window — one ultradian cycle
   final hrMedLocal = List<double>.filled(nEpoch, hrMedGlobal);
-  final hrArousalLocal = List<double>.filled(nEpoch, hrMedGlobal + 6.0);
+  final arousalLift = tuning.wakeSensitivity == WakeSensitivity.lower ? 9.0 : 6.0;
+  final hrArousalLocal = List<double>.filled(nEpoch, hrMedGlobal + arousalLift);
   final hrP25Local = List<double>.filled(nEpoch, hrMedGlobal);
   for (var e = 0; e < nEpoch; e++) {
     final lo = math.max(0, e - _hrWinEpochs);
@@ -1163,7 +1228,7 @@ CardioStagerResult classifyCardioEpochs(
     final m = percentileSorted(win, 50);
     if (m != null) {
       hrMedLocal[e] = m;
-      hrArousalLocal[e] = m + math.max(6.0, (sd ?? 6));
+      hrArousalLocal[e] = m + math.max(arousalLift, (sd ?? 6));
       hrP25Local[e] = percentileSorted(win, 25) ?? m;
     }
   }
@@ -1422,7 +1487,7 @@ CardioStagerResult classifyCardioEpochs(
   // ── record this night's baselines for the rolling per-user profile (P2) ─────
   // Only when the edge armed recording AND the staged span is a real sleep
   // (≥60 min) — naps must not pollute the sleeper's night profile.
-  if (cardioRecordObservations && nEpoch >= 120 && sleepHr.isNotEmpty) {
+  if (recordObservation && cardioRecordObservations && nEpoch >= 120 && sleepHr.isNotEmpty) {
     final hrSleepMed = median(sleepHr);
     _cardioObservations.add(SleepNightObservation(
       epochs: nEpoch,

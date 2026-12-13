@@ -23,6 +23,7 @@
 //   * Chunk invariance is exact: any chunking, with a save/restore through JSON
 //     text between chunks, gives the same rows as one fold.
 
+import 'stager_tuning.dart';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -516,7 +517,9 @@ class EpochRows {
   /// Uses upstream's pooled-run baseline and per-run coverage rules. Continuity
   /// passes receive segment boundaries so they cannot bridge an unobserved gap. Features retain
   /// their observed context when a session's start or end moves.
-  List<StageSegment> stageWindow(int startSec, int endSec) {
+  List<StageSegment> stageWindow(int startSec, int endSec, {
+    StagerTuning tuning = const StagerTuning.standard(),
+  }) {
     if (endSec <= startSec) return const [];
     final rows = [..._final, ..._provisional()];
     final pieces = <StageSegment>[];
@@ -557,6 +560,8 @@ class EpochRows {
         rk: [for (final r in pooled) r.rk],
         sdnn: [for (final r in pooled) r.sdnn]),
         segmentStarts: segmentStarts,
+        observedEpochs: [for (final r in pooled) r._hrSeconds == 30],
+        tuning: tuning,
         startTsSec: runs.isEmpty ? null : runs.first.lo,
         endTsSec: runs.isEmpty ? null : runs.last.hi);
     final labels = result.base.stages;

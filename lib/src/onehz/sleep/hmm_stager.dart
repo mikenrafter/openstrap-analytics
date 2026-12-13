@@ -13,6 +13,7 @@
 // sleep specialist. Do NOT rely on these analytics for medical decisions.
 
 import 'dart:math';
+import 'stager_tuning.dart';
 
 enum SleepState { wake, nremLight, nremDeep, rem }
 
@@ -241,6 +242,7 @@ class SleepStageAnalyzer {
     double enmo = -1.0, // -1 = absent (see viterbiDecode)
     double skinTemp = 0.0,
     bool isContactLost = false,
+    StagerTuning tuning = const StagerTuning.standard(),
   }) {
     if (isContactLost ||
         effectiveHrMin == null ||
@@ -276,7 +278,7 @@ class SleepStageAnalyzer {
     final motionMeasured = enmo >= 0 && effectiveEnmoMedian != null;
     final motion =
         motionMeasured ? enmo / max(effectiveEnmoMedian!, 0.005) : 1.0;
-    final motionWake = motionMeasured ? _sigmoid(motion, 5.0, 1.0) : 0.0;
+    final motionWake = motionMeasured ? _sigmoid(motion, tuning.wakeSensitivity == WakeSensitivity.lower ? 7.0 : 5.0, 1.0) : 0.0;
     final motionSleep = motionMeasured ? 1.0 - _sigmoid(motion, 4.0, 1.5) : 1.0;
     // Skin temp vs the night median, normalised so ~100 centi-°C = 1 °C.
     // Absent temp = no thermal evidence (excluded from the noisy-OR, i.e.
@@ -293,7 +295,7 @@ class SleepStageAnalyzer {
         // strong cue can carry wake, so brief awakenings with movement but
         // barely-elevated HR are still caught.
         final autonomic =
-            _sigmoid(hrNorm, 1.15, 0.05) * (1.0 - _sigmoid(rmssdNorm, 0.8, 0.05));
+            _sigmoid(hrNorm, tuning.wakeSensitivity == WakeSensitivity.lower ? 1.20 : 1.15, 0.05) * (1.0 - _sigmoid(rmssdNorm, 0.8, 0.05));
         // Weak HR-only bonus for "quiet wakefulness" (issue #593 pattern:
         // lying still, HR clearly above the personal sleep baseline, RMSSD
         // barely moved). Capped at 0.5 and centred high (1.25×) so REM —
@@ -331,7 +333,47 @@ class SleepStageAnalyzer {
       effectiveRmssdMean == null ||
       ((!_plausibleHr(hr) || !_plausibleRmssd(rmssd)) && enmo < 0);
 
-  List<SleepState> viterbiDecode(List<Map<String, dynamic>> nightData) {
+  /// Decode a 30-second epoch grid. For aggregated rows, [observedEpochs]
+  /// must mark epochs containing missing input; channel presence alone cannot
+  /// reveal a partial epoch. [segmentStarts] marks omitted recording gaps.
+  /// Optional `ts` values are seconds and also prevent bridging discontinuities.
+  /// Persist [StagerTuning.identity] alongside any cached labels.
+  List<SleepState> viterbiDecode(List<Map<String, dynamic>> nightData, {
+    StagerTuning tuning = const StagerTuning.standard(),
+    List<bool>? observedEpochs,
+    List<int> segmentStarts = const [],
+  }) {
+    final result = _viterbiDecode(nightData, tuning);
+    if (result.isEmpty || (tuning.wakeSensitivity == WakeSensitivity.standard &&
+        tuning.briefWakeBridgeMin == 0)) return result;
+    if (tuning.wakeSensitivity == WakeSensitivity.lower) {
+      final standard = _viterbiDecode(nightData, const StagerTuning.standard());
+      for (var i = 0; i < result.length; i++) {
+        if (result[i] == SleepState.wake && standard[i] != SleepState.wake) {
+          result[i] = standard[i];
+        }
+      }
+    }
+    final observed = observedEpochs ?? [for (final row in nightData)
+      !_unmeasured((row['hr'] as num?)?.toDouble() ?? 0,
+        (row['rmssd'] as num?)?.toDouble() ?? 0,
+        (row['enmo'] as num?)?.toDouble() ?? -1,
+        row['isContactLost'] == true)];
+    final boundaries = List<int>.of(segmentStarts);
+    for (var i = 1; i < nightData.length; i++) {
+      final before = nightData[i - 1]['ts'], after = nightData[i]['ts'];
+      if (before is num && after is num &&
+          (!before.isFinite || !after.isFinite || (after - before - 30).abs() > .001)) {
+        boundaries.add(i);
+      }
+    }
+    return bridgeBriefWake(result, isWake: (s) => s == SleepState.wake,
+      observed: observed, epochSec: 30,
+      maxMinutes: tuning.briefWakeBridgeMin, segmentStarts: boundaries);
+  }
+
+  List<SleepState> _viterbiDecode(List<Map<String, dynamic>> nightData,
+      StagerTuning tuning) {
     if (nightData.isEmpty) return [];
 
     final T = nightData.length;
@@ -347,7 +389,7 @@ class SleepStageAnalyzer {
       final rmssd = (nightData[0]['rmssd'] as num?)?.toDouble() ?? 0.0;
       final initProb = (state == SleepState.wake || state == SleepState.nremLight) ? log(0.5) : double.negativeInfinity;
       viterbi[0][i] = initProb +
-          _getEmissionLogProb(state, hr, rmssd,
+          _getEmissionLogProb(state, hr, rmssd, tuning: tuning,
               enmo: (nightData[0]['enmo'] as num?)?.toDouble() ?? -1.0,
               skinTemp: (nightData[0]['skin_temp'] as num?)?.toDouble() ?? 0.0,
               isContactLost: nightData[0]['isContactLost'] == true);
@@ -371,7 +413,7 @@ class SleepStageAnalyzer {
       for (var j = 0; j < N; j++) {
         final nextState = states[j];
         final emission =
-            _getEmissionLogProb(nextState, hr, rmssd,
+            _getEmissionLogProb(nextState, hr, rmssd, tuning: tuning,
                 enmo: enmo, skinTemp: skinTemp, isContactLost: contactLost);
         var maxLogProb = double.negativeInfinity;
         var bestPrevState = 0;
