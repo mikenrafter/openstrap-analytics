@@ -104,7 +104,7 @@ final _typeDecl = RegExp(
     r'^(?:(?:abstract|final|base|sealed|interface|mixin)\s+)*(?:class|mixin|enum|typedef|extension type)\s+(\w+)',
     multiLine: true);
 final _fnDecl = RegExp(
-    r'^(?!(?:import|export|part|library|class|enum|typedef|const|final|var|late|abstract|mixin|extension|static|return|if|for|while|switch|else|sealed|base|interface)\b)[A-Za-z_][\w<>,?\[\]. \t\r\n]*?\s(\w+)\s*(?:<[^>(]*>)?\(',
+    r'^(?!(?:import|export|part|library|class|enum|typedef|const|final|var|late|abstract|mixin|extension|static|return|if|for|while|switch|else|sealed|base|interface)\b)(?:[A-Za-z_][\w<>,?\[\]. \t\r\n]*?|\((?:[\w<>,?\[\]. \t\r\n]|\{[^{}]*\})*\)\??)\s(\w+)\s*(?:<[^>(]*>)?\(',
     multiLine: true);
 
 /// Public top-level names declared in [file] itself, split by kind.
@@ -139,7 +139,8 @@ Map<String, String> _publicApi(
         out[n] = file;
       }
     }
-    for (final e in _directives(file).where((e) => e.kind == 'export')) {
+    for (final e in _directives(file)
+        .where((e) => e.kind == 'export' || e.kind == 'part')) {
       final sub = expose(e.path);
       for (final en in sub.entries) {
         if (e.show.isNotEmpty && !e.show.contains(en.key)) continue;
@@ -223,6 +224,7 @@ const _expectedGroups = [
   'sleep.stage',
   'hrv.freq',
   'night.rhythm',
+  'pulse.episodes',
   'day.blocks',
   'readiness.stress_illness',
   'activity.load',
@@ -268,10 +270,35 @@ class Example {
     expect(_declaredSource(source).fns, {'factoryWithWrappedType', 'oneLine'});
     expect(_declaredSource(source).types, {'Example'});
   });
+  // why: pulseRespiratorySpectrum once hid from this scanner behind its record
+  // return type; the typedef that fixed it is a workaround, so pin the scanner.
+  test('declaration scanner sees functions returning an inline record', () {
+    const source = """
+({double hz, double power})? recordReturn(List<int> xs) => null;
+({
+  double wrapped, double more
+}) wrappedRecord() => (wrapped: 1, more: 2);
+(int, int) positional() => (1, 2);
+double plain() => 1;
+class Example {
+  ({int a}) method() => (a: 1);
+}
+""";
+    expect(_declaredSource(source).fns,
+        {'recordReturn', 'wrappedRecord', 'positional', 'plain'});
+    expect(_declaredSource(source).types, {'Example'});
+  });
   test('public API scan includes the multiline aggregate-only readiness factory', () {
     expect(_publicApi(libs: _publicLibs)['readinessLnRmssdAggregator'],
         'lib/src/onehz/clinical/readiness_lnrmssd_aggregator.dart');
   });
+  // why: public classes in part files are exported by their owning library.
+  // CLAIM(registry-part-api): production minute folds must have a real owner.
+  test('public API scan includes the minute accumulator in its part file', () {
+    expect(_publicApi()['IncrementalMinuteMetrics'],
+        'lib/src/onehz/incremental_minutes.dart');
+  });
+
   test('orphan scan includes aggregate-only functions by default', () {
     expect(_publicApi(fnsOnly: true)['readinessLnRmssdAggregator'],
         'lib/src/onehz/clinical/readiness_lnrmssd_aggregator.dart');

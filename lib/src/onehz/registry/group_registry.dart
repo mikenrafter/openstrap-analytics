@@ -72,11 +72,19 @@ class GroupRegistry {
 /// public. test/registry_closure_test.dart re-derives all of this from source.
 const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
+    id: 'wake.evidence',
+    kind: GroupKind.algorithm,
+    counter: 1,
+    members: ['wakeHrBaseline', 'wakeRecentEnmo', 'wakeEnmoTrend'],
+    api: ['wakeRecentHr', 'wakeBaselineEnmo'],
+    files: ['lib/src/onehz/sleep/wake_evidence.dart'],
+  ),
+  GroupDecl(
     id: 'found.core',
     kind: GroupKind.foundation,
     counter: 3, // 3: Lomb-Scargle trig-free recurrence (last-digit drift)
     members: ['median'],
-    api: ['needBaselineNote'],
+    api: ['needBaselineNote', 'hasRegressingBeatTimes'],
     files: [
       'lib/src/aggregate/checkpoint.dart',
       'lib/src/aggregate/laws.dart',
@@ -137,10 +145,14 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
   GroupDecl(
     id: 'sleep.stage',
     kind: GroupKind.algorithm,
-    counter: 4, // 4: explicit retrospective wake sensitivity and continuity
+    counter: 5, // 5: reconcile fork staging APIs with upstream wake tuning
     members: ['segmentSleep', 'stageMinuteRanges', 'cardioStager'],
     api: [
       'bridgeBriefWake',
+      'SleepSegmentation.unobservedWindow',
+      'computeNightBaselines',
+      'hmm628Stages',
+      'hmm628IsDegenerate',
       'resetCardioObservations',
       'takeCardioObservations',
       'detectSleepCycles',
@@ -173,6 +185,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/human/sleep_regularity.dart',
       'lib/src/onehz/incremental_core.dart',
       'lib/src/onehz/sleep/advanced_stager.dart',
+      'lib/src/onehz/sleep/sleep_pipeline_hmm.dart',
       'lib/src/onehz/sleep/band_offset.dart',
       'lib/src/onehz/sleep/cardio_row_cache.dart',
       'lib/src/onehz/sleep/cardio_stager.dart',
@@ -258,6 +271,20 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/sleep/circadian_window.dart',
     ],
   ),
+  // Pulse owns its cost-bearing entrypoints. Shared RR/window math remains
+  // in the existing foundation and rhythm modules, without another cleaner.
+  GroupDecl(
+    id: 'pulse.episodes',
+    kind: GroupKind.algorithm,
+    counter: 1,
+    members: ['detectPulseEpisodes', 'pulseRespiratorySpectrum', 'pulseRespiratoryFit'],
+    deps: ['found.core', 'found.rr_correction'],
+    files: [
+      'lib/src/onehz/clinical/irregular_window.dart',
+      'lib/src/onehz/clinical/pulse_episodes.dart',
+      'lib/src/onehz/clinical/pulse_respiratory_spectrum.dart',
+    ],
+  ),
   GroupDecl(
     id: 'day.blocks',
     kind: GroupKind.algorithm,
@@ -275,6 +302,8 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'lib/src/onehz/clinical/rmssd_gate.dart',
       'lib/src/onehz/incremental_core.dart',
       'lib/src/onehz/sleep/advanced_stager.dart',
+      'lib/src/onehz/sleep/sleep_pipeline_hmm.dart',
+      'lib/src/onehz/sleep/epoch_rows.dart',
       'lib/src/onehz/sleep/band_offset.dart',
       'lib/src/onehz/sleep/cardio_row_cache.dart',
       'lib/src/onehz/sleep/cardio_stager.dart',
@@ -345,6 +374,7 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
     counter: 2,
     members: ['banisterTrimp', 'dailyActiveMinutes', 'strainScore'],
     api: [
+      'IncrementalMinuteMetrics',
       'strainFromNetTrimp',
       'strainScoreFromSeries',
       'strainCurveFromSeries',
@@ -370,6 +400,15 @@ const GroupRegistry kAnalyticsGroupRegistry = GroupRegistry(1, <GroupDecl>[
       'found.baseline_ewma',
     ],
     files: [
+      'lib/src/onehz/clinical/hrv_jitter_evidence.dart',
+      'lib/src/onehz/clinical/hrv_time.dart',
+      'lib/src/onehz/clinical/hrv_time_aggregator.dart',
+      'lib/src/onehz/clinical/rmssd_gate.dart',
+      'lib/src/onehz/incremental.dart',
+      'lib/src/onehz/incremental_enmo.dart',
+      'lib/src/onehz/incremental_hrv.dart',
+      'lib/src/onehz/incremental_minutes.dart',
+      'lib/src/onehz/incremental_state.dart',
       'lib/src/aggregate/aggregator.dart',
       'lib/src/aggregate/json_support.dart',
       'lib/src/aggregate/primitives.dart',

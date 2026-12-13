@@ -15,6 +15,9 @@
 //       honesty-bounded; stager.dart holds only the shared post-processing
 //       (StagerResult, Webster rescore, consolidation) it reuses. The
 //       autonomic-HR-only stager that used to live in stager.dart is DELETED.
+//   - CAUSAL (online) wake/NREM/REM stager       (causal_stager.dart) —
+//       the same features/weights/cutoffs on past-only windows, abstains with a
+//       reason; for live decisions, NOT a replacement for cardioStager.
 //   - Nonparametric circadian IS/IV/RA/L5/M10     (circadian_np.dart)
 //
 // Pure Dart, built on the package foundations (RR correction, Lomb-Scargle,
@@ -51,3 +54,5 @@ export 'cycles.dart';
 export 'night_hrv_shape.dart';
 
 export 'stager_tuning.dart';
+export 'sleep_pipeline_hmm.dart';
+export 'wake_evidence.dart';
