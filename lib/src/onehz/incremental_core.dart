@@ -1,9 +1,20 @@
 import 'dart:math' as math;
 
+import '../aggregate/json_support.dart' show decodeDouble, encodeDouble;
 import 'util.dart';
 
 /// Removable, mergeable centered moments, with an origin to retain precision
 /// when a series has a large offset and a small spread.
+// Welford, B. P. (1962). Note on a method for calculating corrected sums of
+// squares and products. Technometrics 4(3):419-420.
+// add uses Welford's recurrence; remove algebraically reverses that update,
+// with a nonnegative M2 clamp. Partition merging follows
+// Chan, T. F., Golub, G. H., LeVeque, R. J. (1983). Algorithms for computing
+// the sample variance: analysis and recommendations. The American Statistician
+// 37(3):242-247.
+// Removable/mergeable centered-moment recurrence. Algebraically equivalent to
+// batch moments; floating-point order differs. The long-run drift fixture checks
+// 1e-9, not bit identity.
 class RunningMoments {
   int _count = 0;
   double _origin = 0, _meanOffset = 0, _m2 = 0;
@@ -16,7 +27,7 @@ class RunningMoments {
     result._count = _readCount(json['count']);
     result._origin = _readFinite(json['origin']);
     result._meanOffset = _readFinite(json['meanOffset']);
-    result._m2 = _readFinite(json['m2']);
+    result._m2 = _readM2(json['m2']);
     if (result._m2 < 0 ||
         (result._count == 0 &&
             (result._origin != 0 ||
@@ -85,9 +96,9 @@ class RunningMoments {
         'version': 1,
         'type': 'RunningMoments',
         'count': _count,
-        'origin': _origin,
-        'meanOffset': _meanOffset,
-        'm2': _m2,
+        'origin': encodeDouble(_origin),
+        'meanOffset': encodeDouble(_meanOffset),
+        'm2': encodeDouble(_m2),
       };
 }
 
@@ -99,6 +110,12 @@ class RunningMoments {
 ///
 /// Only for data that really is integral. Values that are nearly all distinct
 /// (accelerometer magnitudes) gain nothing: the list is as long as the data.
+// Hyndman, R. J., Fan, Y. (1996). Sample quantiles in statistical packages.
+// The American Statistician 50(4):361-365.
+// percentileSorted implements type 7: zero-based rank = (n - 1) * p / 100,
+// linearly interpolating adjacent ranks; this histogram preserves that rule.
+// Exact histogram reformulation of percentileSorted(): counts identify identical
+// expanded-list ranks with the same interpolation. No new estimator.
 class IntHistogram {
   static const _maxInt64 = 0x7fffffffffffffff;
 
@@ -235,6 +252,9 @@ class IntHistogram {
 
 /// Fixed-grid spectral sums. Raw snapshots establish that each sync is a
 /// genuine prefix; callers may revise or remove any earlier sample.
+// Press & Rybicki 1989 lombScargle() on the identical fixed grid using retained
+// trigonometric sums and centered moments. Algebraically equal; long-run drift
+// fixtures check 1e-9, not bit identity.
 class IncrementalLombScargle {
   final List<double> _frequencies;
   List<double> _t = [], _y = [];
@@ -447,6 +467,16 @@ double _readFinite(Object? value) {
   return value.toDouble();
 }
 
+double _readM2(Object? value) {
+  final result = decodeDouble(value);
+  if ((!result.isFinite && value is! String) ||
+      result.isNaN ||
+      result.isNegative) {
+    throw const FormatException('Invalid number');
+  }
+  return result;
+}
+
 List<double> _readDoubles(Object? value, {bool finite = false}) {
   if (value is! List) throw const FormatException('Expected a numeric list');
   return [for (final item in value) _readDouble(item, finite: finite)];
@@ -493,11 +523,19 @@ class CalculationCache {
   int get computations => _computations;
   int get hits => _hits;
 
+  /// Returns the cached result while [dependencies] are unchanged, otherwise
+  /// runs [calculate]. Results are copied in and out so callers cannot mutate
+  /// the cache.
+  ///
+  /// The default copier keeps the usual JSON-shaped lists and maps and their
+  /// element types. A result type it cannot rebuild exactly (for example a map
+  /// of sets) must pass [copy]; without it the first evaluation throws an
+  /// [ArgumentError] rather than handing back a differently typed value.
   T evaluate<T>(String key, Object? dependencies, T Function() calculate,
-      {bool full = false}) {
+      {bool full = false, T Function(T value)? copy}) {
     final old = _entries[key];
     if (!full && old != null && _deepEqual(old.dependencies, dependencies)) {
-      final result = _copyValue(old.value) as T;
+      final result = _copyResult<T>(old.value, copy, key);
       _entries.remove(key);
       _entries[key] = old;
       _hits++;
@@ -506,8 +544,8 @@ class CalculationCache {
     // Snapshot before calling user code, which may itself mutate dependencies.
     // Prepare both copies before committing, so exceptions preserve the old entry.
     final snapshot = _snapshotDependency(dependencies);
-    final value = _copyValue(calculate());
-    final result = _copyValue(value) as T;
+    final value = _copyResult<T>(calculate(), copy, key);
+    final result = _copyResult<T>(value, copy, key);
     _entries.remove(key);
     _entries[key] = _CalculationEntry(snapshot, value);
     while (_entries.length > maxEntries) {
@@ -520,14 +558,38 @@ class CalculationCache {
   void clear() => _entries.clear();
 }
 
+T _copyResult<T>(Object? value, T Function(T value)? copy, String key) {
+  if (copy != null) return copy(value as T);
+  final copied = _copyValue(value);
+  if (copied is! T) {
+    throw ArgumentError(
+        'CalculationCache "$key": cannot copy a ${value.runtimeType} as $T; '
+        'pass copy: to evaluate for this result type');
+  }
+  return copied;
+}
+
+/// Owned copy of a dependency. Lists, sets and maps are copied so an in-place
+/// change by the caller is seen as a change. Any other collection is refused:
+/// it would be stored by reference and a later mutation would compare equal to
+/// itself.
 Object? _snapshotDependency(Object? value) {
   if (value is List)
     return [for (final item in value) _snapshotDependency(item)];
+  if (value is Set)
+    return {for (final item in value) _snapshotDependency(item)};
   if (value is Map) {
     return {
       for (final entry in value.entries)
         entry.key: _snapshotDependency(entry.value)
     };
+  }
+  if (value is Iterable) {
+    throw ArgumentError.value(
+        value,
+        'dependencies',
+        'use a List, Set or Map; a ${value.runtimeType} cannot be '
+            'snapshotted');
   }
   return value;
 }
@@ -539,6 +601,18 @@ bool _deepEqual(Object? a, Object? b) {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
       if (!_deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Set && b is Set) {
+    if (a.length != b.length) return false;
+    // CLAIM(cache-set-equality): snapshots own nested collections; compare
+    // contents without reusing a match [calculation_cache_test.dart].
+    final unmatched = b.toList();
+    for (final item in a) {
+      final index = unmatched.indexWhere((other) => _deepEqual(item, other));
+      if (index < 0) return false;
+      unmatched.removeAt(index);
     }
     return true;
   }
@@ -574,11 +648,17 @@ Object? _copyValue(Object? value) {
     if (value is Map<String, num?>) return _copyMap(value);
     if (value is Map<String, bool?>) return _copyMap(value);
     if (value is Map<String, String?>) return _copyMap(value);
+    if (value is Map<String, List<bool>>) return _copyMap(value);
+    if (value is Map<String, List<bool?>>) return _copyMap(value);
+    // CLAIM(cache-numeric-map-types): narrower lists must precede num lists
+    // under covariance [calculation_cache_test.dart].
     if (value is Map<String, List<double>>) return _copyMap(value);
     if (value is Map<String, List<int>>) return _copyMap(value);
+    if (value is Map<String, List<num>>) return _copyMap(value);
     if (value is Map<String, List<String>>) return _copyMap(value);
     if (value is Map<String, List<double?>>) return _copyMap(value);
     if (value is Map<String, List<int?>>) return _copyMap(value);
+    if (value is Map<String, List<num?>>) return _copyMap(value);
     if (value is Map<String, List<String?>>) return _copyMap(value);
     if (value is Map<String, Map<String, double>>) return _copyMap(value);
     if (value is Map<String, Map<String, int>>) return _copyMap(value);

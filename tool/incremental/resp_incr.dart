@@ -9,6 +9,8 @@
 // that list with the batch's own arithmetic => bit-identical.
 import 'dart:math' as math;
 
+import 'package:openstrap_analytics/src/aggregate/json_support.dart';
+
 import 'package:openstrap_analytics/onehz.dart'
     hide RrCorrector, RrSettled, RrSnapshot, IrregularScreenState;
 
@@ -42,24 +44,85 @@ double _powerAt(LombScargle ls, double fHz) {
 // rsaRespRate
 // ===========================================================================
 class _SegCounts {
-  final List<double> peaks = [], peakHz = [], peakPwr = [];
-  int atCeiling = 0, belowBand = 0, thin = 0;
+  final List<double> peaks = [], peakHz = [], peakPwr = [], peakHr = [];
+  // Past-limit peaks, kept for the heart-rate tracking test.
+  final List<double> ambBr = [], ambHz = [], ambPwr = [], ambHr = [];
+  int atCeiling = 0, atFloor = 0, belowBand = 0, thin = 0, gappy = 0;
+  int ambiguous = 0;
+  // The at-ceiling sub-windows' own ceilings, br/min (min and max).
+  double ceilingLo = double.infinity, ceilingHi = 0.0;
+  // The ambiguous sub-windows' own alias limits, br/min (min and max).
+  double okLo = double.infinity, okHi = 0.0;
   _SegCounts copy() {
     final c = _SegCounts();
     c.peaks.addAll(peaks);
     c.peakHz.addAll(peakHz);
     c.peakPwr.addAll(peakPwr);
+    c.peakHr.addAll(peakHr);
+    c.ambBr.addAll(ambBr);
+    c.ambHz.addAll(ambHz);
+    c.ambPwr.addAll(ambPwr);
+    c.ambHr.addAll(ambHr);
     c.atCeiling = atCeiling;
+    c.atFloor = atFloor;
     c.belowBand = belowBand;
     c.thin = thin;
+    c.gappy = gappy;
+    c.ceilingLo = ceilingLo;
+    c.ceilingHi = ceilingHi;
+    c.ambiguous = ambiguous;
+    c.okLo = okLo;
+    c.okHi = okHi;
     return c;
   }
 }
+
+/// [a] and [b] sorted by [double.compareTo] (as `median` sorts), merged.
+List<double> _mergeSorted(List<double> a, List<double> b) {
+  if (b.isEmpty) return a;
+  if (a.isEmpty) return b;
+  final out = List<double>.filled(a.length + b.length, 0);
+  var i = 0, j = 0, k = 0;
+  while (i < a.length && j < b.length) {
+    out[k++] = a[i].compareTo(b[j]) <= 0 ? a[i++] : b[j++];
+  }
+  while (i < a.length) {
+    out[k++] = a[i++];
+  }
+  while (j < b.length) {
+    out[k++] = b[j++];
+  }
+  return out;
+}
+
+/// Usable sub-windows at which the batch's confidence reaches full weight
+/// (resp_rate.dart `_rsaFullWeightSubwindows`).
+const double _rsaFullWeightSubwindows = 23;
+
+// Same text as resp_rate.dart's private _trackingNote.
+String _trackingNote(({double slope, double se, bool pass})? t) => t == null
+    ? ' (too few sub-windows, or too little heart-rate change, to test '
+        'whether the peak follows heart rate as an alias would)'
+    : ' (the peak moved ${t.slope.toStringAsFixed(2)} ± '
+        '${t.se.toStringAsFixed(2)} br/min per bpm of heart rate; an alias '
+        'moves 1, breathing 0, and this — or the slow-heart half of the '
+        'night alone — could not rule out the alias)';
 
 class RsaWelchState {
   static const double segSec = rsaSegmentSec; // 300
   // buffer of settled beats (ms and s), from the next unfinished sub-window
   List<double> _tMs = [], _ts = [], _nn = [];
+  // Every NN folded, sorted: the whole-input ceiling is the MEDIAN beat
+  // interval, which needs all of them (upstream's gap-free ceiling).
+  List<double> _sorted = [];
+  // A non-finite beat time was folded: the batch abstains on it.
+  bool _nonFinite = false;
+  // A beat time moved backward in the folded stream (across folds too): the
+  // batch refuses the whole input on it, and the cached segments cannot show
+  // it once the buffer has been cut, so the fact is kept.
+  bool _regressing = false;
+  // The last folded beat time (ms), for the seam with the next fold or tail.
+  double? _prevMs;
   double? _first;
   int _count = 0;
   double _lastT = 0;
@@ -70,9 +133,36 @@ class RsaWelchState {
   RsaWelchState();
 
   int get bufferedBeats => _nn.length;
-  int get foldedSegments => _sc.peaks.length + _sc.atCeiling + _sc.belowBand + _sc.thin;
+  int get foldedSegments =>
+      _sc.peaks.length + _sc.atCeiling + _sc.atFloor + _sc.belowBand + _sc.thin + _sc.gappy + _sc.ambiguous;
 
   void fold(List<double> nn, List<double> tMs) {
+    // Checked before any state changes: a rejected call must leave the columns
+    // the same length.
+    if (nn.length != tMs.length) {
+      throw ArgumentError('nn and tMs must have the same length');
+    }
+    var prev = _prevMs;
+    for (final t in tMs) {
+      if (prev != null && t.isFinite && prev.isFinite && t < prev) {
+        _regressing = true;
+      }
+      prev = t;
+    }
+    _prevMs = prev;
+    _sorted = _mergeSorted(_sorted, [...nn]..sort());
+    for (final t in tMs) {
+      if (!(t / 1000.0).isFinite) _nonFinite = true;
+    }
+    if (_nonFinite) {
+      // Nothing settles after a non-finite time (the walk below would never
+      // end); the batch abstains, and so does [evaluate].
+      _nn.addAll(nn);
+      _tMs.addAll(tMs);
+      _ts.addAll([for (final t in tMs) t / 1000.0]);
+      _count += nn.length;
+      return;
+    }
     for (var i = 0; i < nn.length; i++) {
       _nn.add(nn[i]);
       _tMs.add(tMs[i]);
@@ -105,15 +195,25 @@ class RsaWelchState {
     final lo = _lowerBound(tSec, s);
     final hi = _lowerBound(tSec, s + segSec);
     final k = hi - lo;
-    if (k < 30 || tSec[hi - 1] - tSec[lo] < segSec * 0.8) {
+    final segT = tSec.sublist(lo, hi);
+    final segNn = nnMs.sublist(lo, hi);
+    // Time-complete = the kept beats COVER >= 80 % of the sub-window (sum of
+    // NN, not first-to-last span), judged before the beat count.
+    final coveredSec = segNn.fold<double>(0, (a, b) => a + b) / 1000.0;
+    if (coveredSec < segSec * 0.8) {
+      c.gappy++;
+      return;
+    }
+    if (k < 30) {
       c.thin++;
       return;
     }
-    final segT = tSec.sublist(lo, hi);
-    final segNn = nnMs.sublist(lo, hi);
     final segSpan = segT.last - segT.first;
-    final segHi = rsaCeilingHz(segSpan / (k - 1));
-    if (segHi < rsaHiHz) {
+    // The sub-window's ceiling from its median beat interval, gap-free.
+    final segBeat = median(segNn)! / 1000.0;
+    final segHi = rsaCeilingHz(segBeat);
+    final segOk = rsaUnambiguousHz(segBeat);
+    if (segOk <= rsaLoHz) {
       c.belowBand++;
       return;
     }
@@ -130,11 +230,29 @@ class RsaWelchState {
     }
     if (pk >= segHi - (segHi - rsaLoHz) / (grid - 1)) {
       c.atCeiling++;
+      c.ceilingLo = math.min(c.ceilingLo, segHi * 60);
+      c.ceilingHi = math.max(c.ceilingHi, segHi * 60);
+      return;
+    }
+    // Upstream's floor guard withholds the skirt of a below-band peak.
+    if (pk <= rsaLoHz + math.min(2 / segSpan, 2 / rsaSegmentSec)) {
+      c.atFloor++;
+      return;
+    }
+    if (pk >= segOk) {
+      c.ambiguous++;
+      c.okLo = math.min(c.okLo, segOk * 60);
+      c.okHi = math.max(c.okHi, segOk * 60);
+      c.ambBr.add(pk * 60.0);
+      c.ambHz.add(pk);
+      c.ambPwr.add(_powerAt(ls, pk));
+      c.ambHr.add(60 / segBeat);
       return;
     }
     c.peaks.add(pk * 60.0);
     c.peakHz.add(pk);
     c.peakPwr.add(_powerAt(ls, pk));
+    c.peakHr.add(60 / segBeat);
   }
 
   /// `rsaRespRate(settled ++ tail, artifactFraction: ...)`.
@@ -144,6 +262,15 @@ class RsaWelchState {
       double minConsensus = 0.5,
       double maxArtifact = 0.30}) {
     const inputs = ['rr_cleaned', 'beat_times'];
+    // Mismatched columns are the batch's "too few beats" refusal; reading
+    // allTs.first below would throw before the batch fallback could say so.
+    if (tailNn.length != tailTMs.length) {
+      return const Metric<RespEstimate>.absent(
+        tier: Tier.high,
+        inputs_used: inputs,
+        note: 'too few beats for an RSA spectral estimate (need ≥20)',
+      );
+    }
     final n = _count + tailNn.length;
     if (n < 20) {
       return const Metric<RespEstimate>.absent(
@@ -161,8 +288,10 @@ class RsaWelchState {
     if (!_folding) {
       // short record (< 2 sub-windows): the oracle's segSec = span/2 rule
       // makes every window length depend on the total. Buffer holds all
-      // beats here (no folding yet), so just call the oracle.
-      return rsaRespRate(allNn, allTMs, artifactFraction: artifactFraction);
+      // beats here (no folding yet, and a non-finite time never starts it),
+      // so just call the oracle.
+      return rsaRespRate(allNn, allTMs, artifactFraction: artifactFraction,
+          tolBrpm: tolBrpm, minConsensus: minConsensus, maxArtifact: maxArtifact);
     }
     if (artifactFraction > maxArtifact) {
       return Metric<RespEstimate>.absent(
@@ -172,6 +301,23 @@ class RsaWelchState {
             '— RSA peak unreliable',
       );
     }
+    if (_nonFinite || allTs.any((t) => !t.isFinite)) {
+      return const Metric<RespEstimate>.absent(
+        tier: Tier.high,
+        inputs_used: inputs,
+        note: 'non-finite beat time',
+      );
+    }
+    // The batch checks order before the span: folded beats, the seam to the
+    // tail, and the tail itself.
+    if (_regressing ||
+        hasRegressingBeatTimes([if (_prevMs != null) _prevMs!, ...tailTMs])) {
+      return const Metric<RespEstimate>.absent(
+        tier: Tier.high,
+        inputs_used: inputs,
+        note: 'regressing beat time',
+      );
+    }
     if (spanSec <= 0) {
       return const Metric<RespEstimate>.absent(
         tier: Tier.high,
@@ -179,15 +325,23 @@ class RsaWelchState {
         note: 'degenerate beat times',
       );
     }
-    final meanNnSec = spanSec / (n - 1);
-    final hiHz = rsaCeilingHz(meanNnSec);
-    if (hiHz < rsaHiHz) {
+    // The beat interval is the median NN over settled ++ tail (gap-free);
+    // _mergeSorted already returns it sorted.
+    final beatSec =
+        percentileSorted(_mergeSorted(_sorted, [...tailNn]..sort()), 50)! /
+            1000.0;
+    final hiHz = rsaCeilingHz(beatSec);
+    final okHz = rsaUnambiguousHz(beatSec);
+    if (okHz <= rsaLoHz) {
       return Metric<RespEstimate>.absent(
         tier: Tier.high,
         inputs_used: inputs,
-        note: 'beat rate ${round6(60 / meanNnSec)} bpm resolves only to '
-            '${round6(hiHz * 60)} br/min — below the HF band, any peak could be '
-            'an alias; rate withheld',
+        note: 'sleeping heart rate ${(60 / beatSec).toStringAsFixed(1)} bpm '
+            '(median beat interval ${beatSec.toStringAsFixed(2)} s) can tell '
+            'breathing from a faster rate folded onto it (an alias) only below '
+            '${(okHz * 60).toStringAsFixed(1)} br/min, under the '
+            '${(rsaLoHz * 60).toStringAsFixed(0)} br/min floor of the band; '
+            'rate withheld',
       );
     }
     // provisional sub-windows on a copy: those that end after the settled edge
@@ -197,26 +351,84 @@ class RsaWelchState {
       _evalSeg(s, allTs, allNn, sc);
       s += segSec / 2;
     }
-    return _finish(sc, segSec, hiHz, artifactFraction, tolBrpm, minConsensus);
+    return _finish(sc, segSec, hiHz, okHz, beatSec, artifactFraction, tolBrpm,
+        minConsensus);
   }
 
   static Metric<RespEstimate> _finish(_SegCounts c, double segSec, double hiHz,
-      double artifactFraction, double tolBrpm, double minConsensus) {
+      double okHz, double beatSec, double artifactFraction, double tolBrpm, double minConsensus) {
     const inputs = ['rr_cleaned', 'beat_times'];
-    final peaks = c.peaks, peakHz = c.peakHz, peakPwr = c.peakPwr;
+    final peaks = [...c.peaks], peakHz = [...c.peakHz], peakPwr = [...c.peakPwr];
+    var ambiguous = c.ambiguous;
+    ({double slope, double se, bool pass})? tracking;
+    var kept = 0;
+    if (c.ambBr.isNotEmpty) {
+      tracking = rsaHrTrackingTest(
+          [...c.peakHr, ...c.ambHr], [...c.peaks, ...c.ambBr],
+          resolutionBrpm: 60 / segSec);
+      if (tracking != null && tracking.pass) {
+        peaks.addAll(c.ambBr);
+        peakHz.addAll(c.ambHz);
+        peakPwr.addAll(c.ambPwr);
+        kept = c.ambBr.length;
+        ambiguous = 0;
+      }
+    }
+    final dropped =
+        c.atCeiling + c.atFloor + c.belowBand + c.thin + c.gappy + ambiguous;
+    final total = peaks.length + dropped;
     if (peaks.length < 3) {
-      final dropped = c.atCeiling + c.belowBand + c.thin;
-      final why = dropped == 0
-          ? 'only ${peaks.length} usable sub-windows'
-          : (c.belowBand >= c.atCeiling && c.belowBand >= c.thin
-              ? '${c.belowBand} of ${peaks.length + dropped} sub-windows had a beat '
-                  'rate too low to cover the HF band (any peak could be an alias)'
-              : (c.atCeiling >= c.thin
-                  ? '${c.atCeiling} of ${peaks.length + dropped} sub-windows peaked '
-                      'at/above the resolvable ceiling '
-                      '(${round6(hiHz * 60)} br/min)'
-                  : '${c.thin} of ${peaks.length + dropped} sub-windows were too '
-                      'sparse or gappy to spectrum'));
+      // The largest counter is the reason; ties go to the earlier entry.
+      final reasons = <(int, String)>[
+        (
+          ambiguous,
+          ambiguous == 0
+              ? ''
+              : '$ambiguous of $total sub-windows peaked above '
+                  '${c.okLo.toStringAsFixed(1)}'
+                  '${c.okHi > c.okLo ? '–${c.okHi.toStringAsFixed(1)}' : ''} '
+                  'br/min, where at sleeping heart rate '
+                  '${(60 / beatSec).toStringAsFixed(1)} bpm the peak could be '
+                  'an alias of a faster rate folded down by the beat timing'
+                  '${_trackingNote(tracking)}'
+        ),
+        (
+          c.belowBand,
+          '${c.belowBand} of $total sub-windows had a beat rate too low to '
+              'tell any breathing rate from an alias'
+        ),
+        (
+          c.atCeiling,
+          c.atCeiling == 0
+              ? ''
+              : '${c.atCeiling} of $total sub-windows peaked at/above their '
+                  'resolvable ceiling (${round6(c.ceilingLo)}'
+                  '${c.ceilingHi > c.ceilingLo ? '–${round6(c.ceilingHi)}' : ''} '
+                  'br/min)'
+        ),
+        (
+          c.atFloor,
+          '${c.atFloor} of $total sub-windows peaked at the floor of the RSA band '
+              '(${round6(rsaLoHz * 60)} br/min) — the true rate may be below it'
+        ),
+        (
+          c.gappy,
+          '${c.gappy} of $total ${round6(segSec)}s sub-windows had less than '
+              '80 % of their time covered by clean beats (sensor gaps or '
+              'rejected beats)'
+        ),
+        (
+          c.thin,
+          '${c.thin} of $total sub-windows had fewer than 30 beats or no '
+              'spectral peak'
+        ),
+      ];
+      var top = reasons.first;
+      for (final r in reasons.skip(1)) {
+        if (r.$1 > top.$1) top = r;
+      }
+      final why =
+          dropped == 0 ? 'only ${peaks.length} usable sub-windows' : top.$2;
       return Metric<RespEstimate>.absent(
         tier: Tier.high,
         inputs_used: inputs,
@@ -228,14 +440,16 @@ class RsaWelchState {
     for (final p in peaks) {
       if ((p - medBrpm0).abs() <= tolBrpm) within++;
     }
-    final consensus = within / peaks.length;
+    final voters = peaks.length + c.atFloor + ambiguous;
+    final consensus = within / voters;
     if (consensus < minConsensus) {
       return Metric<RespEstimate>.absent(
         tier: Tier.high,
         inputs_used: inputs,
         note: 'HF peak unstable across the window\'s own sub-windows — only '
-            '$within of ${peaks.length} ${round6(segSec)}s sub-windows fall '
-            'within ${round6(tolBrpm)} br/min of the median; withheld',
+            '$within of $voters ${round6(segSec)}s sub-windows fall '
+            'within ${round6(tolBrpm)} br/min of the median; withheld'
+            '${ambiguous > 0 ? '; $ambiguous of them peaked past the alias limit${_trackingNote(tracking)}' : ''}',
       );
     }
     var best = 0;
@@ -243,9 +457,13 @@ class RsaWelchState {
       if ((peaks[i] - medBrpm0).abs() < (peaks[best] - medBrpm0).abs()) best = i;
     }
     final brpm = peaks[best];
-    final conf = ((1 - artifactFraction) * consensus).clamp(0.2, 0.9);
+    final conf = ((1 - artifactFraction) *
+            consensus *
+            (peaks.length / _rsaFullWeightSubwindows).clamp(0.0, 1.0))
+        .clamp(0.2, 0.9);
     return Metric<RespEstimate>(
-      value: RespEstimate(brpm, peakHz[best], peakPwr[best], 'rsa'),
+      value: RespEstimate(brpm, peakHz[best], peakPwr[best], 'rsa',
+          usableSubwindows: peaks.length, subwindows: total),
       confidence: conf,
       tier: Tier.high,
       inputs_used: inputs,
@@ -253,32 +471,54 @@ class RsaWelchState {
           'median of ${peaks.length} ${round6(segSec)}s sub-windows, $within of '
           'them within ${round6(tolBrpm)} br/min of it — brpm, peak_hz and power '
           'all come from the medoid sub-window); PRV-derived; this window could '
-          'resolve up to ${round6(hiHz * 60)} br/min',
+          'resolve up to ${round6(hiHz * 60)} br/min'
+          '${okHz < hiHz ? ', free of aliasing below ${(okHz * 60).toStringAsFixed(1)} br/min' : ''}'
+          '${kept > 0 ? '; $kept sub-windows past that limit kept because their peak did not follow heart rate (${tracking!.slope.toStringAsFixed(2)} ± ${tracking.se.toStringAsFixed(2)} br/min per bpm; an alias moves 1)' : ''}',
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'tMs': _tMs,
-        'nn': _nn,
+        'tMs': [for (final x in _tMs) encodeDouble(x)],
+        'nn': [for (final x in _nn) encodeDouble(x)],
+        'sorted': [for (final x in _sorted) encodeDouble(x)],
+        'nonFinite': _nonFinite,
+        'regressing': _regressing,
+        'prevMs': _prevMs == null ? null : encodeDouble(_prevMs!),
         'first': _first,
         'count': _count,
         'lastT': _lastT,
         'folding': _folding,
         'next': _next,
-        'peaks': _sc.peaks,
-        'peakHz': _sc.peakHz,
-        'peakPwr': _sc.peakPwr,
+        'peaks': List<double>.of(_sc.peaks),
+        'peakHz': List<double>.of(_sc.peakHz),
+        'peakPwr': List<double>.of(_sc.peakPwr),
+        'peakHr': List<double>.of(_sc.peakHr),
+        'ambBr': List<double>.of(_sc.ambBr),
+        'ambHz': List<double>.of(_sc.ambHz),
+        'ambPwr': List<double>.of(_sc.ambPwr),
+        'ambHr': List<double>.of(_sc.ambHr),
         'atCeiling': _sc.atCeiling,
+        'atFloor': _sc.atFloor,
         'belowBand': _sc.belowBand,
         'thin': _sc.thin,
+        'gappy': _sc.gappy,
+        'ceilingLo': _sc.ceilingLo.isFinite ? _sc.ceilingLo : null,
+        'ceilingHi': _sc.ceilingHi,
+        'ambiguous': _sc.ambiguous,
+        'okLo': _sc.okLo.isFinite ? _sc.okLo : null,
+        'okHi': _sc.okHi,
       };
 
   factory RsaWelchState.fromJson(Map<String, dynamic> j) {
-    List<double> dl(Object? o) => [for (final x in o as List) (x as num).toDouble()];
+    List<double> dl(Object? o) => [for (final x in o as List) decodeDouble(x)];
     final s = RsaWelchState();
     s._tMs = dl(j['tMs']);
     s._ts = [for (final t in s._tMs) t / 1000.0];
     s._nn = dl(j['nn']);
+    s._sorted = dl(j['sorted']);
+    s._nonFinite = j['nonFinite'] as bool;
+    s._regressing = j['regressing'] as bool? ?? false;
+    s._prevMs = j['prevMs'] == null ? null : decodeDouble(j['prevMs']);
     s._first = (j['first'] as num?)?.toDouble();
     s._count = j['count'] as int;
     s._lastT = (j['lastT'] as num).toDouble();
@@ -287,9 +527,21 @@ class RsaWelchState {
     s._sc.peaks.addAll(dl(j['peaks']));
     s._sc.peakHz.addAll(dl(j['peakHz']));
     s._sc.peakPwr.addAll(dl(j['peakPwr']));
+    s._sc.peakHr.addAll(dl(j['peakHr']));
+    s._sc.ambBr.addAll(dl(j['ambBr']));
+    s._sc.ambHz.addAll(dl(j['ambHz']));
+    s._sc.ambPwr.addAll(dl(j['ambPwr']));
+    s._sc.ambHr.addAll(dl(j['ambHr']));
     s._sc.atCeiling = j['atCeiling'] as int;
+    s._sc.atFloor = j['atFloor'] as int;
     s._sc.belowBand = j['belowBand'] as int;
     s._sc.thin = j['thin'] as int;
+    s._sc.gappy = j['gappy'] as int;
+    s._sc.ceilingLo = (j['ceilingLo'] as num?)?.toDouble() ?? double.infinity;
+    s._sc.ceilingHi = (j['ceilingHi'] as num).toDouble();
+    s._sc.ambiguous = j['ambiguous'] as int;
+    s._sc.okLo = (j['okLo'] as num?)?.toDouble() ?? double.infinity;
+    s._sc.okHi = (j['okHi'] as num).toDouble();
     return s;
   }
 }
@@ -304,18 +556,46 @@ class RespWindowsState {
   int _bin = 0;
   RsaWelchState _open = RsaWelchState();
   int _openCount = 0;
+  // The open bin is one the clock came back to: the batch would merge these
+  // beats into the bin's earlier ones, which are no longer held, so it gets no
+  // estimate at all rather than a second one beside the old.
+  bool _openReturned = false;
   final List<double> closed = [];
+  // Bin index of each entry of [closed], and every bin closed so far
+  // (estimate or not), to tell a return from a step forward.
+  final List<int> _closedIdx = [];
+  final Set<int> _seen = {};
 
   RespWindowsState({this.windowMs = 1800000.0, this.minBeats = 60});
 
-  void _closeOpen(List<double> sink, RsaWelchState st, int count) {
-    if (count < minBeats) return;
+  /// Closes the open bin [idx]: its estimate joins [sink] unless it is thin,
+  /// unresolved, or a returned bin.
+  void _closeOpen(List<double> sink, List<int> sinkIdx, int idx,
+      RsaWelchState st, int count, bool returned) {
+    if (count < minBeats || returned) return;
     final r = st.evaluate(const [], const [], artifactFraction: 0.0);
     final b = r.present ? r.value!.brpm : null;
-    if (b != null) sink.add(b);
+    if (b != null) {
+      sink.add(b);
+      sinkIdx.add(idx);
+    }
+  }
+
+  /// The clock moved to a bin that was already closed: its old estimate is
+  /// dropped, so the bin has none.
+  static void _withdraw(List<double> sink, List<int> sinkIdx, int idx) {
+    for (var k = sinkIdx.length - 1; k >= 0; k--) {
+      if (sinkIdx[k] == idx) {
+        sinkIdx.removeAt(k);
+        sink.removeAt(k);
+      }
+    }
   }
 
   void fold(List<double> nn, List<double> tMs) {
+    if (nn.length != tMs.length) {
+      throw ArgumentError('nn and tMs must have the same length');
+    }
     var from = 0;
     for (var i = 0; i < nn.length; i++) {
       _t0 ??= tMs[i];
@@ -324,7 +604,10 @@ class RespWindowsState {
         _open.fold(nn.sublist(from, i), tMs.sublist(from, i));
         _openCount += i - from;
         from = i;
-        _closeOpen(closed, _open, _openCount);
+        _closeOpen(closed, _closedIdx, _bin, _open, _openCount, _openReturned);
+        _seen.add(_bin);
+        _openReturned = _seen.contains(idx);
+        if (_openReturned) _withdraw(closed, _closedIdx, idx);
         _open = RsaWelchState();
         _openCount = 0;
         _bin = idx;
@@ -337,40 +620,47 @@ class RespWindowsState {
   /// `_respPerWindow(settled ++ tail)`.
   List<double> evaluate(List<double> tailNn, List<double> tailTMs) {
     final out = [...closed];
+    final outIdx = [..._closedIdx];
     if (tailNn.isEmpty) {
-      _closeOpen(out, _open, _openCount);
+      _closeOpen(out, outIdx, _bin, _open, _openCount, _openReturned);
       return out;
     }
+    final seen = {..._seen};
     // tail beats may open new bins: split by bin index
     var curIdx = _bin;
     var curSettledOpen = _open;
     var curCount = _openCount;
+    var curReturned = _openReturned;
     var from = 0;
-    var useCopy = true; // the first bin continues the settled open bin
     for (var i = 0; i < tailNn.length; i++) {
       final idx = ((tailTMs[i] - (_t0 ?? tailTMs[0])) / windowMs).floor();
       if (idx != curIdx) {
-        _flushTail(out, curSettledOpen, curCount, useCopy, tailNn.sublist(from, i),
-            tailTMs.sublist(from, i));
-        useCopy = false;
+        _flushTail(out, outIdx, curIdx, curSettledOpen, curCount, curReturned,
+            tailNn.sublist(from, i), tailTMs.sublist(from, i));
+        seen.add(curIdx);
+        curReturned = seen.contains(idx);
+        if (curReturned) _withdraw(out, outIdx, idx);
         curSettledOpen = RsaWelchState();
         curCount = 0;
         curIdx = idx;
         from = i;
       }
     }
-    _flushTail(out, curSettledOpen, curCount, useCopy, tailNn.sublist(from),
-        tailTMs.sublist(from));
+    _flushTail(out, outIdx, curIdx, curSettledOpen, curCount, curReturned,
+        tailNn.sublist(from), tailTMs.sublist(from));
     return out;
   }
 
-  void _flushTail(List<double> out, RsaWelchState st, int count, bool settled,
-      List<double> nn, List<double> t) {
+  void _flushTail(List<double> out, List<int> outIdx, int idx, RsaWelchState st,
+      int count, bool returned, List<double> nn, List<double> t) {
     final total = count + nn.length;
-    if (total < minBeats) return;
+    if (total < minBeats || returned) return;
     final r = st.evaluate(nn, t, artifactFraction: 0.0);
     final b = r.present ? r.value!.brpm : null;
-    if (b != null) out.add(b);
+    if (b != null) {
+      out.add(b);
+      outIdx.add(idx);
+    }
   }
 }
 
@@ -407,7 +697,7 @@ class HrvFreqState {
   final List<_Band> _bands;
   List<double> _ts = [], _y = [];
   double? _first;
-  int _count = 0;
+  int _count = 0, _dropped = 0;
   double _lastT = 0;
 
   HrvFreqState({this.oversample = 4.0, this.includeUlf = true})
@@ -442,13 +732,21 @@ class HrvFreqState {
   }
 
   void fold(List<double> nn, List<double> tMs) {
+    if (nn.length != tMs.length) throw ArgumentError('beat columns differ');
+    if (tMs.any((t) => !(t / 1000.0).isFinite)) {
+      throw ArgumentError('beat times must be finite');
+    }
+    _count += nn.length;
     for (var i = 0; i < nn.length; i++) {
-      _y.add(nn[i]);
       final s = tMs[i] / 1000.0;
+      if (_first != null && s < _lastT) {
+        _dropped++;
+        continue;
+      }
+      _y.add(nn[i]);
       _ts.add(s);
       _first ??= s;
       _lastT = s;
-      _count++;
     }
     if (_count == 0) return;
     for (final b in _bands) {
@@ -508,8 +806,29 @@ class HrvFreqState {
         note: 'too few beats for a spectral estimate',
       );
     }
-    final ts = [..._ts, for (final t in tailTMs) t / 1000.0];
-    final y = [..._y, ...tailNn];
+    if (tailNn.length != tailTMs.length) throw ArgumentError('beat columns differ');
+    if (tailTMs.any((t) => !(t / 1000.0).isFinite)) {
+      return const Metric<HrvFreq>.absent(tier: Tier.high, inputs_used: inputs,
+          note: 'non-finite beat time');
+    }
+    final ts = [..._ts], y = [..._y];
+    var latest = _first == null ? double.negativeInfinity : _lastT;
+    var dropped = _dropped;
+    for (var i = 0; i < tailNn.length; i++) {
+      final t = tailTMs[i] / 1000.0;
+      if (t < latest) {
+        dropped++;
+      } else {
+        ts.add(t);
+        y.add(tailNn[i]);
+        latest = t;
+      }
+    }
+    if (dropped > 0 &&
+        (dropped > n * kMaxRegressingBeatFraction || n - dropped < 16)) {
+      return const Metric<HrvFreq>.absent(tier: Tier.high, inputs_used: inputs,
+          note: 'regressing beat time');
+    }
     final first = _first ?? ts.first;
     final last = ts.last;
     final spanSec = last - first;
@@ -571,15 +890,19 @@ class HrvFreqState {
       note: hfGated
           ? 'HF suppressed: artifact fraction ${round6(artifactFraction)} '
               '> gate — LF/VLF reported, HF/LF-HF/nu/total withheld'
-          : 'PRV spectrum; HF band quantization-limited at 1 Hz',
+          : dropped > 0
+              ? 'PRV spectrum; $dropped beats behind a re-anchored clock '
+                  'left out; HF band quantization-limited at 1 Hz'
+              : 'PRV spectrum; HF band quantization-limited at 1 Hz',
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'ts': _ts,
-        'y': _y,
+        'ts': List<double>.of(_ts),
+        'y': List<double>.of(_y),
         'first': _first,
         'count': _count,
+        'dropped': _dropped,
         'lastT': _lastT,
         'bands': [
           for (final b in _bands)
@@ -594,6 +917,7 @@ class HrvFreqState {
     s._y = [for (final x in j['y'] as List) (x as num).toDouble()];
     s._first = (j['first'] as num?)?.toDouble();
     s._count = j['count'] as int;
+    s._dropped = j['dropped'] as int;
     s._lastT = (j['lastT'] as num).toDouble();
     final bs = j['bands'] as List;
     for (var i = 0; i < s._bands.length; i++) {

@@ -168,6 +168,20 @@ class Calories {
           ? restingHr + activeHRRFraction * (hrmax - restingHr)
           : null;
 
+  /// Day total above this multiple of basal is refused by [dailyEnergy]
+  /// (returns null). See the guard there. Sustained daily expenditure in
+  /// elite endurance athletes tops out around 4.3-5x BMR (Westerterp et al.
+  /// 1986, Int J Sports Med; Saris et al. 1989, Tour de France), so a single
+  /// wrist-HR day above 5x is treated as artifact, not billed.
+  static const double maxDailyEnergyBasalMultiple = 5.0;
+
+  /// False when [total] is above [maxDailyEnergyBasalMultiple] x a full
+  /// 1440-minute basal. The ceiling is a fixed daily number, not pro-rated by
+  /// the window: a 60 minute walk is judged the same as inside a full day.
+  /// Shared by [dailyEnergy] and the incremental path.
+  static bool dayEnergyPlausible(double basalPerMin, double total) =>
+      !(basalPerMin > 0 && total > maxDailyEnergyBasalMultiple * basalPerMin * 1440);
+
   /// 60 s/min × 4.184 kJ/kcal.
   static const double workoutDivisor = 251.04;
 
@@ -349,6 +363,14 @@ class Calories {
     }
     active += walking;
     final basal = basalPerMin * dayMinutes;
+    // Implausible-day guard (issue #111): hours of motion-artifact HR above the
+    // gate bill 7-9k kcal days. Abstain, never cap (a cap is a substituted
+    // number). Ceiling: the highest multi-week means reported for elite
+    // cyclists in the Tour de France are ~4.3-5x BMR (Westerterp 1986, Saris
+    // 1989); a single day above 5x basal is not credible from a wrist HR
+    // stream. ponytail: one constant; a motion-corroborated gate needs accel
+    // in this signature.
+    if (!dayEnergyPlausible(basalPerMin, basal + active)) return null;
     return (
       total: basal + active,
       active: active,
@@ -372,20 +394,28 @@ class Calories {
     double hrmax,
     double flexHr,
     double basalPerMin,
-  })? _energyCtx(WorkoutUserProfile profile, double hrmax, double restingHr) {
+  })? _energyCtx(WorkoutUserProfile profile, double hrmax, double restingHr,
+      {double? basalKcalPerMin}) {
     final weightKg = profile.weightKg > 0 ? profile.weightKg : 70.0;
     final heightCm = profile.heightCm > 0 ? profile.heightCm : 170.0;
     final age = profile.age > 0 ? profile.age : 30.0;
     final flexHr = activeGateHr(hrmax, restingHr);
     if (flexHr == null) return null;
+    // An override stands in for the profile's basal rate, which is never
+    // negative or non-finite: a bad one is refused like a bad anchor (no
+    // pricing) instead of billing minutes at a negative surplus.
+    if (basalKcalPerMin != null &&
+        !(basalKcalPerMin.isFinite && basalKcalPerMin >= 0)) {
+      return null;
+    }
     return (
       coeffs: resolveCoeffs(profile.sex),
       weightKg: weightKg,
       age: age,
       hrmax: hrmax,
       flexHr: flexHr,
-      basalPerMin: mifflinBmrKcalDay(weightKg, heightCm, age, profile.sex) /
-          1440.0,
+      basalPerMin: basalKcalPerMin ??
+          mifflinBmrKcalDay(weightKg, heightCm, age, profile.sex) / 1440.0,
     );
   }
 
@@ -529,12 +559,20 @@ class Calories {
 
   /// Prepares fixed profile and anchor math once for independent minute bills.
   /// Returns null under the same anchor gate as [dailyEnergy].
+  /// [basalKcalPerMin] retains a checkpoint's pricing basis for both HR and
+  /// walking surplus; otherwise the profile determines the basal rate.
+  // Keytel et al. 2005 active energy, Mifflin-St Jeor 1990 basal energy and Tudor-
+  // Locke et al. 2019 cadence METs, as in dailyEnergy(). Shared minute bills
+  // preserve bill order and separate HR/walking accumulation; hourly output sums
+  // covered records without extrapolation.
   static MinuteEnergyPricer? minuteEnergyPricer({
     required WorkoutUserProfile profile,
     required double hrmax,
     required double restingHr,
+    double? basalKcalPerMin,
   }) {
-    final ctx = _energyCtx(profile, hrmax, restingHr);
+    final ctx =
+        _energyCtx(profile, hrmax, restingHr, basalKcalPerMin: basalKcalPerMin);
     if (ctx == null) return null;
     return MinuteEnergyPricer._(
         ctx.basalPerMin, (hr, cadence) => _bill(ctx, hr, cadence));
@@ -543,6 +581,10 @@ class Calories {
   /// Assembles previously priced minute bills without evaluating HR or cadence.
   /// Intended for keyed incremental callers that retain the exact bills and
   /// replace only changed minutes. Walking is already included in active.
+  // Keytel et al. 2005 active energy, Mifflin-St Jeor 1990 basal energy and Tudor-
+  // Locke et al. 2019 cadence METs, as in dailyEnergy(). Shared minute bills
+  // preserve bill order and separate HR/walking accumulation; hourly output sums
+  // covered records without extrapolation.
   static MinuteEnergySeries assembleMinuteEnergySeries(
     List<
             ({
@@ -596,13 +638,20 @@ class Calories {
   /// zero. The bucket is `floor((minute + minuteOffset) / 60)`: with index
   /// minutes that is "hours since the series start"; with epoch minutes pass
   /// the local UTC offset in minutes (e.g. 330) to bucket by local hour.
+  // Keytel et al. 2005 active energy, Mifflin-St Jeor 1990 basal energy and Tudor-
+  // Locke et al. 2019 cadence METs, as in dailyEnergy(). Shared minute bills
+  // preserve bill order and separate HR/walking accumulation; hourly output sums
+  // covered records without extrapolation.
   static List<HourlyEnergy> hourlyRollup(
     List<MinuteEnergy> minutes, {
     int minuteOffset = 0,
   }) {
     final byHour = <int, List<MinuteEnergy>>{};
     for (final m in minutes) {
-      (byHour[(m.minute + minuteOffset) ~/ 60] ??= []).add(m);
+      final adjusted = m.minute + minuteOffset;
+      // Integer modulo keeps floor semantics for negative local-hour offsets.
+      final hour = (adjusted - adjusted % 60) ~/ 60;
+      (byHour[hour] ??= []).add(m);
     }
     final hours = byHour.keys.toList()..sort();
     return [

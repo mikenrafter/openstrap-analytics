@@ -33,6 +33,29 @@ void main() {
       }
     });
 
+    test(
+        'REGRESSION: a non-finite phase draws AND discloses the population curve',
+        () {
+      // The curve fell back to the population phase on NaN while the note
+      // still claimed a phase fitted on the user's own data.
+      final nan = alertnessForecast(
+        wakeLocalHour: 7,
+        sleepDurationHours: 7,
+        circadianAcrophaseHours: double.nan,
+      );
+      final none = alertnessForecast(wakeLocalHour: 7, sleepDurationHours: 7);
+      expect(nan.present, isTrue);
+      expect(nan.note, contains('ASSUMED from the population'));
+      expect(nan.note, isNot(contains('fitted on your own data')));
+      expect(nan.value!.troughLabel, none.value!.troughLabel);
+      final fitted = alertnessForecast(
+        wakeLocalHour: 7,
+        sleepDurationHours: 7,
+        circadianAcrophaseHours: 16,
+      );
+      expect(fitted.note, contains('fitted on your own data'));
+    });
+
     test('the safety refusal is on every output, present or absent', () {
       final present =
           alertnessForecast(wakeLocalHour: 7, sleepDurationHours: 7.5);
@@ -90,7 +113,23 @@ void main() {
         if (shape[i] > shape[peak]) peak = i;
       }
       final peakClock = 7 + peak * 0.25;
-      expect(peakClock, closeTo(15.75, 0.5));
+      expect(peakClock, closeTo(16.75, 0.5));
+    });
+
+    test('the 12 h ultradian term puts the dip after lunch, not mid-morning',
+        () {
+      // Process U's trough sits 3 h before the circadian acrophase (Åkerstedt,
+      // Folkard & Portin 2004), ~13:48 at the default phase. It used to peak AT
+      // the acrophase with no offset: a dip at 10:48, a bump at 16:48, so the
+      // curve climbed steeply through late morning and then sagged in the late
+      // afternoon while C was still peaking.
+      final v =
+          alertnessForecast(wakeLocalHour: 6, sleepDurationHours: 9).value!;
+      double at(double h) => v.shape[((h - 6) / v.stepHours).round()];
+      final lateMorningRise = at(12) - at(10.75);
+      final lateAfternoonRise = at(16.75) - at(15);
+      expect(lateAfternoonRise, greaterThan(0));
+      expect(lateMorningRise, lessThan(lateAfternoonRise));
     });
 
     test('RD-02: the low window moves with sleep length, not with the horizon',
@@ -211,6 +250,30 @@ void main() {
         metric: 'rhr',
         sessionTypesByDate: football(dates),
         coverage: [for (var i = 0; i < 60; i++) 0.1],
+      );
+      expect(m.present, isFalse);
+    });
+
+    test('the next ROW after a wear gap is not the next morning', () {
+      // Every session day is followed by two unworn days with no row, then an
+      // elevated morning. None of those mornings followed the session.
+      final all = _dates(120);
+      const noise = [0.0, 1, -1, 2, -2, 1, -1, 0, 2, -2];
+      final dates = <String>[];
+      final values = <double?>[];
+      final sessions = <String, List<String>>{};
+      for (var d = 0; d < 120; d++) {
+        final c = d % 7; // 0..3 worn, 4..5 unworn, 6 = elevated morning
+        if (c == 4 || c == 5) continue;
+        dates.add(all[d]);
+        values.add(50.0 + noise[d % 10] + (c == 6 ? 10 : 0));
+        if (c == 3) sessions[all[d]] = ['football'];
+      }
+      final m = sessionMorningEffects(
+        dates: dates,
+        values: values,
+        metric: 'rhr',
+        sessionTypesByDate: sessions,
       );
       expect(m.present, isFalse);
     });
@@ -357,6 +420,18 @@ void main() {
       expect(m.present, isTrue);
       expect(m.value!.longestIntervalDays, 60);
       expect(m.value!.maxConsecutiveDifferenceDays, 32);
+    });
+
+    test('an interval past the long-interval criterion is a hole, not a bar',
+        () {
+      // 75 days: under the old 90-day cutoff this was charted and met the
+      // 60-day criterion on its own, while the app's cycle screen refused the
+      // same log. One rule, one threshold.
+      final m = cycleLengthSeries(
+          onsets([28, 28, 75, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28]));
+      expect(m.present, isFalse);
+      expect(m.note, contains('log_has_holes:intervals_over_60d=1'));
+      expect(cycleLengthImplausibleGapDays, cycleLongIntervalCriterionDays);
     });
   });
 }

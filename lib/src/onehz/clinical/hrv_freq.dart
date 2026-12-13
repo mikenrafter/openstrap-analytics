@@ -19,6 +19,9 @@
 
 import '../types.dart';
 import '../util.dart';
+import '../../aggregate/json_support.dart';
+
+part 'hrv_freq_stream.dart';
 
 class HrvFreq {
   final double? ulf;
@@ -61,6 +64,10 @@ class HrvFreq {
       };
 }
 
+/// Largest share of beats [hrvFreq] will leave out for sitting behind the
+/// record's latest time before it refuses the clock instead.
+const double kMaxRegressingBeatFraction = 0.05;
+
 /// Frequency-domain HRV from cleaned NN.
 ///
 /// [nnMs] cleaned NN intervals (ms). [nnTimesMs] their cumulative beat times
@@ -83,7 +90,48 @@ Metric<HrvFreq> hrvFreq(
   }
 
   // Times in seconds for Hz output; tachogram value = NN (ms).
-  final tSec = [for (final t in nnTimesMs) t / 1000.0];
+  var tSec = [for (final t in nnTimesMs) t / 1000.0];
+  // A non-finite beat time has no place on the clock, and an infinite last
+  // time made the segment walk endless (it never reaches infinity).
+  if (tSec.any((t) => !t.isFinite)) {
+    return const Metric<HrvFreq>.absent(
+      tier: Tier.high,
+      inputs_used: inputs,
+      note: 'non-finite beat time',
+    );
+  }
+  // A capped artifact reset re-anchors the next segment at its source time,
+  // which can sit behind the cumulative RR clock of the segment before it (the
+  // clock ran ahead while the run was being absorbed). Refusing the whole
+  // record for that blanked a night over one 30 s dropout. The beats that fall
+  // behind the latest time already seen are the ones whose position is not
+  // known to be after their predecessors, so they are left out; the rest keep
+  // their own times and the periodogram is irregular-sampling by construction,
+  // so nothing is interpolated or invented. A clock that goes backward for more
+  // than a few percent of the record is not a seam, and still refuses.
+  var nn = nnMs;
+  var droppedBeats = 0;
+  if (hasRegressingBeatTimes(nnTimesMs)) {
+    final keep = <int>[];
+    var latest = double.negativeInfinity;
+    for (var i = 0; i < tSec.length; i++) {
+      if (tSec[i] >= latest) {
+        keep.add(i);
+        latest = tSec[i];
+      }
+    }
+    droppedBeats = tSec.length - keep.length;
+    if (droppedBeats > tSec.length * kMaxRegressingBeatFraction ||
+        keep.length < 16) {
+      return const Metric<HrvFreq>.absent(
+        tier: Tier.high,
+        inputs_used: inputs,
+        note: 'regressing beat time',
+      );
+    }
+    nn = [for (final i in keep) nnMs[i]];
+    tSec = [for (final i in keep) tSec[i]];
+  }
   final spanSec = tSec.last - tSec.first;
   if (spanSec <= 0) {
     return const Metric<HrvFreq>.absent(
@@ -98,10 +146,26 @@ Metric<HrvFreq> hrvFreq(
   // null — absent, not a leakage-filled 0.0 (ULF used to be emitted as exactly
   // 0.0 for any session over 333 s, which is not a 24-h record by any reading).
   final ulf =
-      _welchBandPower(tSec, nnMs, 0.0003, 0.003, oversample: oversample);
-  final vlf = _welchBandPower(tSec, nnMs, 0.003, 0.04, oversample: oversample);
-  final lf = _welchBandPower(tSec, nnMs, 0.04, 0.15, oversample: oversample);
-  final hfRaw = _welchBandPower(tSec, nnMs, 0.15, 0.40, oversample: oversample);
+      _welchBandPower(tSec, nn, 0.0003, 0.003, oversample: oversample);
+  final vlf = _welchBandPower(tSec, nn, 0.003, 0.04, oversample: oversample);
+  final lf = _welchBandPower(tSec, nn, 0.04, 0.15, oversample: oversample);
+  final hfRaw = _welchBandPower(tSec, nn, 0.15, 0.40, oversample: oversample);
+  return _hrvFreqMetric(ulf, vlf, lf, hfRaw,
+      artifactFraction: artifactFraction,
+      hfArtifactGate: hfArtifactGate,
+      droppedBeats: droppedBeats);
+}
+
+Metric<HrvFreq> _hrvFreqMetric(
+  double? ulf,
+  double? vlf,
+  double? lf,
+  double? hfRaw, {
+  required double artifactFraction,
+  required double hfArtifactGate,
+  int droppedBeats = 0,
+}) {
+  const inputs = ['rr_cleaned', 'beat_times'];
   if (lf == null && hfRaw == null) {
     return const Metric<HrvFreq>.absent(
       tier: Tier.high,
@@ -170,7 +234,10 @@ Metric<HrvFreq> hrvFreq(
     note: hfGated
         ? 'HF suppressed: artifact fraction ${round6(artifactFraction)} '
             '> gate — LF/VLF reported, HF/LF-HF/nu/total withheld'
-        : 'PRV spectrum; HF band quantization-limited at 1 Hz',
+        : droppedBeats > 0
+            ? 'PRV spectrum; $droppedBeats beats behind a re-anchored clock '
+                'left out; HF band quantization-limited at 1 Hz'
+            : 'PRV spectrum; HF band quantization-limited at 1 Hz',
   );
 }
 
@@ -222,35 +289,46 @@ double? _welchBandPower(
   var k = 0;
   final step = segSec / 2; // 50 % overlap, the Welch default
   for (var start = tSec.first; start + segSec <= tSec.last; start += step) {
-    final end = start + segSec;
-    final ts = <double>[];
-    final ys = <double>[];
-    for (var i = 0; i < tSec.length; i++) {
-      if (tSec[i] < start) continue;
-      if (tSec[i] >= end) break;
-      ts.add(tSec[i]);
-      ys.add(y[i]);
-    }
-    // A segment has to be BOTH beat-dense and time-complete: a dropout in
-    // the middle leaves few beats spanning the full window, and its
-    // periodogram is a window function, not a spectrum. Endpoint span alone
-    // misses an internal dropout that still leaves beats near both edges, so
-    // also reject on the single largest gap between consecutive beats.
-    if (ts.length < minPointsPerSegment || ts.last - ts.first < segSec * 0.8) {
-      continue;
-    }
-    var maxGap = 0.0;
-    for (var i = 1; i < ts.length; i++) {
-      final g = ts[i] - ts[i - 1];
-      if (g > maxGap) maxGap = g;
-    }
-    if (maxGap > segSec * 0.2) continue;
-    final ls = lombScargle(ts, ys, grid);
-    if (ls == null) continue;
-    final p = ls.bandPower(loHz, hiHz);
+    final p = _welchSegmentPower(tSec, y, start, segSec, loHz, hiHz,
+        grid: grid, minPointsPerSegment: minPointsPerSegment);
+    if (p == null) continue;
     if (!p.isFinite) continue;
     sum += p;
     k++;
   }
   return k == 0 ? null : sum / k;
+}
+
+/// One Welch segment. Streams call this exact function when a segment closes.
+double? _welchSegmentPower(
+  List<double> tSec,
+  List<double> y,
+  double start,
+  double segSec,
+  double loHz,
+  double hiHz, {
+  required List<double> grid,
+  required int minPointsPerSegment,
+}) {
+  final end = start + segSec;
+  final ts = <double>[];
+  final ys = <double>[];
+  for (var i = 0; i < tSec.length; i++) {
+    if (tSec[i] < start) continue;
+    if (tSec[i] >= end) break;
+    ts.add(tSec[i]);
+    ys.add(y[i]);
+  }
+  if (ts.length < minPointsPerSegment || ts.last - ts.first < segSec * 0.8) {
+    return null;
+  }
+  var maxGap = 0.0;
+  for (var i = 1; i < ts.length; i++) {
+    final g = ts[i] - ts[i - 1];
+    if (g > maxGap) maxGap = g;
+  }
+  if (maxGap > segSec * 0.2) return null;
+  final ls = lombScargle(ts, ys, grid);
+  if (ls == null) return null;
+  return ls.bandPower(loHz, hiHz);
 }

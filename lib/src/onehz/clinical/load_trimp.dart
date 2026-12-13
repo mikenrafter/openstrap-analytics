@@ -23,8 +23,11 @@
 // prediction.
 
 import 'dart:math' as math;
+import 'dart:typed_data';
+import '../../aggregate/aggregator.dart';
 import '../types.dart';
 import '../util.dart';
+import 'load_trimp_aggregator.dart';
 
 /// Banister TRIMP over a series of per-minute mean HRs.
 ///
@@ -45,41 +48,11 @@ Metric<double> banisterTrimp(
   required double? maxHr,
   required Sex sex,
 }) {
-  const inputs = ['hr_per_min', 'resting_hr', 'max_hr'];
-  // `maxHr <= restingHr` is FALSE when either is NaN, so the finiteness checks
-  // are load-bearing: a NaN anchor otherwise makes a NaN reserve, and every
-  // clamp below (`hrr < 0`, `hrr > 1`) is false for NaN too, so the sum comes
-  // out NaN inside a PRESENT metric.
-  if (restingHr == null ||
-      maxHr == null ||
-      !restingHr.isFinite ||
-      !maxHr.isFinite ||
-      maxHr <= restingHr ||
-      hrPerMin.isEmpty) {
-    return const Metric<double>.absent(
-      tier: Tier.estimate,
-      inputs_used: inputs,
-      note: 'Banister TRIMP needs finite measured RHR and HRmax (HRmax>RHR)',
-    );
-  }
-  final reserve = maxHr - restingHr;
-  var trimp = 0.0;
-  for (final hr in hrPerMin) {
-    if (!hr.isFinite || hr <= 0) continue; // off-skin + non-finite guard
-    var hrr = (hr - restingHr) / reserve;
-    if (hrr < 0) hrr = 0;
-    if (hrr > 1) hrr = 1;
-    // ONE Banister implementation for the whole package: the sex-specific
-    // weighting factor y lives in [StrainScorer.banisterY]. 1 minute each.
-    trimp += 1.0 * hrr * StrainScorer.banisterY(hrr, female: sex == Sex.female);
-  }
-  return Metric<double>(
-    value: trimp,
-    confidence: 0.6,
-    tier: Tier.estimate,
-    inputs_used: inputs,
-    note: 'Banister exponential TRIMP (wrist HR estimate)',
-  );
+  // Runs [banisterTrimpAggregator] over the whole column in one slice, so the
+  // batch and chunked paths share one implementation. The aggregator carries
+  // the finiteness guards on the anchors and the off-skin / non-finite filter.
+  return banisterTrimpAggregator(restingHr: restingHr, maxHr: maxHr, sex: sex)
+      .run(DoubleColumn(Float64List.fromList(hrPerMin)));
 }
 
 /// Fraction of heart-rate reserve that simply BEING AWAKE costs — THE REFERENCE
@@ -97,7 +70,10 @@ Metric<double> banisterTrimp(
 /// left a day with no activity at all scoring 6.93–12.14 on a 0–21 scale, the
 /// band the anchor table calls "90 min hard session". Every entry point now
 /// takes the level as an argument; [dailyQuietWakingHrr] measures it from the
-/// user's own day. Passing this constant reproduces the anchor table exactly.
+/// user's own day, and [personalQuietWakingHrr] turns those into the trailing
+/// trait every scorer takes. Passing this constant reproduces the anchor
+/// table's Q = 0.20 columns exactly; no caller should pass it for a real user,
+/// and cold start abstains rather than falling back to it.
 const double quietWakingHrr = 0.20;
 
 /// The most a quiet-waking level may be and still be called quiet waking.
@@ -171,19 +147,27 @@ const double maximalNetTrimp = 400.0;
 /// mean anything with the profile and the convention printed next to them:
 ///
 ///   PROFILE  RHR 60, HRmax 187 (Tanaka @30), male constants, 960 waking
-///            minutes, every NON-SESSION minute sitting at exactly
-///            [quietWakingHrr] (= 85 bpm on this profile).
+///            minutes, every NON-SESSION minute sitting at 85 bpm (0.1969
+///            HRR on this profile, its own measured [dailyQuietWakingHrr]).
 ///
-///   inactive 16 h                       TRIMP  176.5 → 0.00
-///   + 60 min walk @105 bpm              TRIMP  192.3 → 2.70
-///   + 45 min moderate run @145 bpm      TRIMP  237.9 → 8.55
-///   + 90 min hard session @165 bpm      TRIMP  392.9 → 16.54
-///   + 5 h @160 bpm                      TRIMP  806.9 → 21.00 (SATURATED)
-///   135 min wear, no activity           TRIMP   24.8 → 0.00
+///                                       TRIMP   lump    guarded  guarded
+///                                               Q=0.20  Q=0.20   Q=0.1969
+///   inactive 16 h                       176.5    0.00    0.00     0.00
+///   + 60 min walk @105 bpm              192.3    2.70    2.70     3.41
+///   + 45 min moderate run @145 bpm      237.9    8.55    8.88     8.90
+///   + 90 min hard session @165 bpm      392.9   16.54   16.65    16.66
+///   + 5 h @160 bpm                      806.9   21.00   21.00    21.00
+///   135 min wear, no activity            24.8    0.00    0.00     0.00
+///
+/// "lump" is [strainScore]; "guarded" is [strainScoreFromSeries], which is
+/// what ships for anything with a per-minute series. They differ only where
+/// quiet minutes below Q would otherwise have been netted against session
+/// minutes — here the few 85-bpm minutes sitting 0.003 HRR under 0.20.
 ///
 /// The old table's "5 h at 160 bpm → 21" was loose, not wrong: with the
 /// baseline subtraction included the scale SATURATES AT ≈3.25 h at 160 bpm
-/// (195 min) and ≈4.25 h at 150 bpm, so everything above that is one number.
+/// (195 min → 21.00 in every column, 190 min stays below) and ≈4.25 h at
+/// 150 bpm, so everything above that is one number.
 ///
 /// THE TABLE ONLY HOLDS AT THE QUIET LEVEL IT WAS GENERATED AT, which is the
 /// point of MOT-03 (edge#226, fixed 2026-08-19). Generated at 0.20 HRR; this
@@ -194,8 +178,8 @@ const double maximalNetTrimp = 400.0;
 /// calls "90 min hard session". The map was never the problem: at their own
 /// 0.274 the same day scores 0.00 and the same day plus an hour's walk scores
 /// 2.15, which is this table's "60 min walk" row. The quiet level is an
-/// argument now, so regenerate the table with whatever you pass, never
-/// separately.
+/// argument now — this user's trailing median, [personalQuietWakingHrr] — so
+/// regenerate the table with whatever you pass, never separately.
 const double strainCurvature = 15.0;
 
 /// The TRIMP that [wakeMinutes] of ordinary waking accrues on its own.
@@ -215,8 +199,18 @@ const double strainCurvature = 15.0;
 /// 10.72/12.72/0.06. Crediting a quiet minute in FULL the moment it clears the
 /// gate is what does it. (Σ(x−Q)·y(x) over the same minutes tracks the current
 /// form within ~1.5 points on gen4 but still breaks MG's honest zeros: 0.00 →
-/// 4.05/4.83.) The gated form is only defensible once [quietWakingHrr] is this
-/// user's own quiet level — MOT-03 — so it is blocked on that, not on taste.
+/// 4.05/4.83.)
+///
+/// WHAT SHIPS NOW is neither that gate nor this lump alone. With MOT-03 done
+/// the level is this user's own trailing median ([personalQuietWakingHrr]),
+/// and [netTrimpAboveQuiet] gates on EXERCISE rather than on Q: minutes at or
+/// above [exerciseFloorHrr] (ACSM's 40 % HRR) are never offset, everything
+/// else nets out among itself exactly as this lump does and floors at 0 as a
+/// block. On a day with no minute at 40 % HRR that is this function to the
+/// last digit, so the honest zeros measured above stay zeros; it only departs
+/// from the lump where quiet time would otherwise have debited a workout. This
+/// subtraction survives as [strainScore] for rescaling a stored TRIMP with no
+/// per-minute series left.
 ///
 /// [quietHrr] is that level: [dailyQuietWakingHrr] measures it, and it is
 /// clamped to (0, [maxQuietHrr]] here so no caller can hand over a baseline
@@ -230,11 +224,8 @@ double baselineTrimp(
   return wakeMinutes * q * StrainScorer.banisterY(q, female: female);
 }
 
-/// Log-map the TRIMP EARNED ABOVE baseline into a 0–21 headline "strain" score.
-///
-///     net    = trimp − baselineTrimp(wakeMinutes, quietHrr)
-///     u      = min(1, net / maximalNetTrimp)
-///     strain = 21 · ln(1 + u·(C−1)) / ln(C),  C = [strainCurvature]
+/// Log-map the TRIMP EARNED ABOVE baseline into a 0–21 headline "strain" score:
+/// `strainFromNetTrimp(trimp − baselineTrimp(wakeMinutes, quietHrr))`.
 ///
 /// [wakeMinutes] is the observed waking wear window that produced [trimp] — it
 /// sets the baseline, so it is required rather than assumed. [quietHrr] is what
@@ -242,15 +233,32 @@ double baselineTrimp(
 /// ([dailyQuietWakingHrr]); it is required for the same reason, and getting it
 /// wrong by 0.07 HRR is the difference between a nothing-day scoring 0 and
 /// scoring 12.
+///
+/// LUMP FORM — CAN DEBIT EXERCISE. Every quiet minute below [quietHrr] nets a
+/// negative term against the whole day, exercise minutes included, so a user
+/// whose quiet sits under the level can see a real run cancelled to 0. Only
+/// for rescaling a stored TRIMP that has no per-minute series left (edge's
+/// strain backfill). Everything with a per-minute series uses
+/// [strainScoreFromSeries].
 double strainScore(
   double trimp, {
   required double wakeMinutes,
   required double quietHrr,
   bool female = false,
-}) {
-  final net =
-      trimp - baselineTrimp(wakeMinutes, quietHrr: quietHrr, female: female);
-  if (net <= 0) return 0.0;
+}) =>
+    strainFromNetTrimp(
+        trimp - baselineTrimp(wakeMinutes, quietHrr: quietHrr, female: female));
+
+/// Map net TRIMP earned above the quiet-waking baseline onto 0–21:
+///
+///     u      = min(1, net / maximalNetTrimp)
+///     strain = 21 · ln(1 + u·(C−1)) / ln(C),  C = [strainCurvature]
+///
+/// The one 0–21 map in this package; [strainScore] (lump) and
+/// [strainScoreFromSeries] (guarded) differ only in how they get to `net`.
+/// A non-finite or non-positive net is 0.
+double strainFromNetTrimp(double net) {
+  if (!net.isFinite || net <= 0) return 0.0;
   final u = math.min(1.0, net / maximalNetTrimp);
   final s = 21.0 *
       math.log(1 + u * (strainCurvature - 1)) /
@@ -260,17 +268,25 @@ double strainScore(
 
 /// Headline 0–21 strain as a Metric, alongside the raw TRIMP (EST tier).
 ///
+/// LUMP FORM — see [strainScore]. The guarded entry point for rescaling a
+/// stored TRIMP that has no per-minute series; anything holding the series
+/// uses [strainScoreFromSeries]. Calling bare [strainScore] for that rescale
+/// skips the non-finite and above-[maxQuietHrr] refusals below.
+///
 /// [trimp] the raw Banister TRIMP for the day/session, [wakeMinutes] the wake
 /// window it was accumulated over, [quietHrr] this user's quiet-waking level
 /// ([dailyQuietWakingHrr]). Absent — with the reason in the note — when any is
 /// missing, non-finite, or out of range: the baseline
 /// subtraction is meaningless without a wake window, guessing one silently
 /// mis-scores every partial-wear day, and a stand-in quiet level is what scored
-/// a day with no activity in it at 12/21 (MOT-03).
+/// a day with no activity in it at 12/21 (MOT-03). [quietSettled] as in
+/// [strainScoreFromSeries]: false lowers confidence and says "calibrating",
+/// never the value — required for the same reason.
 Metric<double> strainScoreMetric(
   double? trimp, {
   required double? wakeMinutes,
   required double? quietHrr,
+  bool quietSettled = false,
   bool female = false,
 }) {
   const inputs = ['trimp', 'wake_minutes', 'quiet_waking_hrr'];
@@ -315,14 +331,315 @@ Metric<double> strainScoreMetric(
           'the day\'s own training away',
     );
   }
-  return Metric<double>(
-    value: strainScore(trimp,
+  return _strainEstimate(
+    strainScore(trimp,
         wakeMinutes: wakeMinutes, quietHrr: quietHrr, female: female),
-    confidence: 0.6,
+    inputs: inputs,
+    quietSettled: quietSettled,
+    settledNote: 'headline 0–21 strain = log map of TRIMP earned above the '
+        'quiet-waking baseline; wrist-HR estimate',
+  );
+}
+
+/// The present-strain envelope shared by [strainScoreMetric] and
+/// [strainScoreFromSeries]. One place, because the two are the lump and
+/// guarded routes to the same headline: if the calibrating rule changed in one
+/// copy only, a backfilled day and a live day with the same quiet level would
+/// carry different confidence and the tests of the untouched copy would still
+/// pass.
+Metric<double> _strainEstimate(
+  double value, {
+  required List<String> inputs,
+  bool quietSettled = false,
+  required String settledNote,
+}) =>
+    Metric<double>(
+      value: value,
+      confidence: quietSettled ? 0.6 : 0.45,
+      tier: Tier.estimate,
+      inputs_used: inputs,
+      note: quietSettled
+          ? settledNote
+          : 'calibrating: quiet-waking level from fewer than '
+              '$quietHrrSettledDays days',
+    );
+
+/// %HRR at or above which a minute is EXERCISE for the strain floor: ACSM's
+/// moderate-intensity floor (40 % HRR). Deliberately the same number as
+/// [maxQuietHrr] and as `Calories.activeHRRFraction`: one boundary between
+/// "living" and "exercise" in the whole package.
+const double exerciseFloorHrr = maxQuietHrr;
+
+/// TRIMP earned above the quiet-waking level, split so quiet time can never
+/// debit exercise.
+///
+/// The lump form ([strainScore]) is `Σ_i (f(x_i) − f(Q))` with `f(x) = x·y(x)`
+/// over every wake minute, so each minute below Q is a negative term that
+/// offsets exercise minutes. For a user who sits at 0.10 HRR against Q = 0.20,
+/// 855 quiet minutes cancel a 45-min run at 145 bpm to 0.00. Even with Q this
+/// user's own level, a day whose quiet stretch sits 0.03 HRR under it halves
+/// that run.
+///
+/// Why not a full per-sample floor `Σ max(0, f(x) − f(Q))`: it is biased
+/// upward on any day with spread around Q, because positive deviations count
+/// and negative ones are dropped — quiet minutes alternating 0.17/0.23 HRR
+/// around Q = 0.20 score 3.86 that way against 0.46 here. That is the MOT-05
+/// failure noted on [baselineTrimp] (honest zeros going to 4.05/4.83).
+///
+/// So living minutes net among themselves and are floored at 0 AS A BLOCK, and
+/// exercise is added in full. On a day with no minute at or above
+/// [exerciseFloorHrr] this equals the lump form exactly, which keeps the
+/// honest zeros MOT-05 protected; algebraically `net == max(lumpNet,
+/// exercise)`, "never less than the exercise minutes alone".
+class NetTrimp {
+  /// Σ over minutes with x ≥ [exerciseFloorHrr] of (x·y(x) − Q·y(Q)). ≥ 0,
+  /// because x ≥ 0.40 ≥ Q and x·y(x) is increasing.
+  final double exercise;
+
+  /// Σ over every other valid minute of (x·y(x) − Q·y(Q)). Either sign.
+  final double living;
+
+  /// Valid (finite, > 0 bpm) minutes the sums ran over.
+  final int minutes;
+
+  const NetTrimp(this.exercise, this.living, this.minutes);
+
+  /// Living minutes cancel among themselves (noise around Q nets to ~0, so an
+  /// honest nothing-day stays 0), then floor at 0 as a block; exercise is
+  /// added in full and is never offset by a quiet afternoon.
+  double get net => exercise + math.max(0.0, living);
+}
+
+/// Whether the anchors and the quiet level can price a minute at all — the
+/// shared gate of [netTrimpAboveQuiet] and [strainCurveFromSeries].
+bool _netAnchorsValid(double? restingHr, double? maxHr, double? quietHrr) =>
+    restingHr != null &&
+    maxHr != null &&
+    quietHrr != null &&
+    restingHr.isFinite &&
+    maxHr.isFinite &&
+    quietHrr.isFinite &&
+    maxHr > restingHr &&
+    quietHrr > 0 &&
+    quietHrr <= maxQuietHrr;
+
+/// [NetTrimp] over per-minute wake HR, against this user's quiet level
+/// [quietHrr] (see [personalQuietWakingHrr]).
+///
+/// Null — never a stand-in — when the anchors are missing, non-finite or
+/// degenerate, when [quietHrr] is outside (0, [maxQuietHrr]], or when no
+/// minute is valid. Same off-skin guard and the same Banister weighting
+/// ([StrainScorer.banisterY]) as [banisterTrimp].
+NetTrimp? netTrimpAboveQuiet(
+  List<double> hrPerMin, {
+  required double? restingHr,
+  required double? maxHr,
+  required double? quietHrr,
+  required Sex sex,
+}) {
+  if (!_netAnchorsValid(restingHr, maxHr, quietHrr)) return null;
+  final acc = _NetAccumulator(restingHr!, maxHr!, quietHrr!, sex);
+  for (final hr in hrPerMin) {
+    acc.add(hr);
+  }
+  return acc.minutes == 0 ? null : acc.result;
+}
+
+/// One pass of [NetTrimp] arithmetic, shared so the curve and the headline
+/// cannot disagree.
+class _NetAccumulator {
+  final double restingHr;
+  final double reserve;
+  final bool female;
+  final double quietRate;
+  var exercise = 0.0;
+  var living = 0.0;
+  var minutes = 0;
+
+  _NetAccumulator(this.restingHr, double maxHr, double quietHrr, Sex sex)
+      : reserve = maxHr - restingHr,
+        female = sex == Sex.female,
+        quietRate = quietHrr *
+            StrainScorer.banisterY(quietHrr, female: sex == Sex.female);
+
+  /// Adds one minute; false (and no change) for an off-skin/non-finite one.
+  bool add(double hr) {
+    if (!hr.isFinite || hr <= 0) return false; // same guard as banisterTrimp
+    final x = math.min(1.0, math.max(0.0, (hr - restingHr) / reserve));
+    final e = x * StrainScorer.banisterY(x, female: female) - quietRate;
+    if (x >= exerciseFloorHrr) {
+      exercise += e;
+    } else {
+      living += e;
+    }
+    minutes++;
+    return true;
+  }
+
+  NetTrimp get result => NetTrimp(exercise, living, minutes);
+}
+
+/// Headline 0–21 strain from per-minute wake HR: Banister TRIMP above this
+/// user's quiet-waking level, exercise minutes protected (see [NetTrimp]).
+///
+/// [quietHrr] is THIS user's level ([personalQuietWakingHrr]); there is no
+/// default and no population fallback (MOT-03). [quietSettled] false (fewer
+/// than [quietHrrSettledDays] days behind the level) lowers confidence and
+/// says "calibrating" — it never changes the value. Required, so no caller
+/// can report a calibrating level at settled confidence by leaving it out
+/// ([QuietLevel.settled]).
+Metric<double> strainScoreFromSeries(
+  List<double> hrPerMin, {
+  required double? restingHr,
+  required double? maxHr,
+  required double? quietHrr,
+  required Sex sex,
+  bool quietSettled = false,
+}) {
+  const inputs = ['hr_per_min', 'resting_hr', 'max_hr', 'quiet_waking_hrr'];
+  final n = netTrimpAboveQuiet(hrPerMin,
+      restingHr: restingHr, maxHr: maxHr, quietHrr: quietHrr, sex: sex);
+  if (n == null) {
+    return const Metric<double>.absent(
+      tier: Tier.estimate,
+      inputs_used: inputs,
+      note: 'strain needs finite RHR < HRmax, this user\'s own quiet-waking '
+          'HRR in (0, $maxQuietHrr], and at least one worn minute',
+    );
+  }
+  return _strainEstimate(
+    strainFromNetTrimp(n.net),
+    inputs: inputs,
+    quietSettled: quietSettled,
+    settledNote:
+        'Banister TRIMP above your quiet-waking level, log-mapped to 0–21',
+  );
+}
+
+/// Cumulative 0–21 strain after each minute of [hrPerMin] (same length; an
+/// invalid minute repeats the previous value, 0 before the first valid one).
+///
+/// Same arithmetic as [strainScoreFromSeries] in one pass, so `curve.last` is
+/// the headline. Exercise already banked never falls back out: `exercise`
+/// only grows, so the curve never drops below what the exercise minutes alone
+/// score.
+///
+/// NOT MONOTONE, deliberately. Living minutes net among themselves, so
+/// positive living banked earlier (a busy morning above Q) can be netted back
+/// out by a quiet evening below it, and the curve declines by exactly that —
+/// e.g. 120 min at 0.30 HRR, 45 min at 145 bpm, then 735 min at 0.10 HRR
+/// (RHR 50, HRmax 187, Q 0.20) reads 10.74 at the end of the run and 9.38 at
+/// the end of the day. A running-max ratchet would hide that, but it would
+/// also bias every quiet day upward (the running max of a random walk around
+/// Q drifts up), which is the MOT-05 inflation [NetTrimp] exists to avoid.
+///
+/// Null when [netTrimpAboveQuiet] would be null.
+List<double>? strainCurveFromSeries(
+  List<double> hrPerMin, {
+  required double? restingHr,
+  required double? maxHr,
+  required double? quietHrr,
+  required Sex sex,
+}) {
+  if (!_netAnchorsValid(restingHr, maxHr, quietHrr)) return null;
+  final acc = _NetAccumulator(restingHr!, maxHr!, quietHrr!, sex);
+  final out = List<double>.filled(hrPerMin.length, 0.0);
+  var last = 0.0;
+  for (var i = 0; i < hrPerMin.length; i++) {
+    if (acc.add(hrPerMin[i])) last = strainFromNetTrimp(acc.result.net);
+    out[i] = last;
+  }
+  return acc.minutes == 0 ? null : out;
+}
+
+/// Prior days needed before a personal level is used at all. With 3 the
+/// median tolerates one unusual day.
+const int quietHrrMinDays = 3;
+
+/// Prior days at which the level counts as settled: a full weekly cycle, so a
+/// run of workdays (or weekend days) cannot set it alone.
+const int quietHrrSettledDays = 7;
+
+/// Trailing window, the same 28 days every other personal baseline uses.
+const int quietHrrWindowDays = 28;
+
+/// Wake minutes a day needs before its own median may enter the trait series.
+/// A 1-hour window measures that hour, not ordinary living.
+const int quietHrrTraitMinMinutes = 360;
+
+/// The resting HR to score a day's strain against: the median of the trailing
+/// [quietHrrWindowDays] prior nights, or [today] when fewer than
+/// [quietHrrMinDays] nights exist.
+///
+/// The quiet level is stored as a fraction of each prior day's own reserve, so
+/// scoring today against THIS MORNING's resting HR compares two different
+/// rulers: a night 3 bpm higher shrinks every minute of the day while the
+/// level stays put, and an ordinary day scored 3.3 reads 0.0 (edge#471). Using
+/// the same slow reference on both sides keeps a raised night from erasing the
+/// day. Null only when there is neither a usable history nor a [today].
+double? steadyRestingHr(double? today, List<double> priorNights) {
+  final valid = [
+    for (final v in priorNights)
+      if (v.isFinite && v > 0) v,
+  ];
+  if (valid.length < quietHrrMinDays) {
+    return today != null && today.isFinite && today > 0 ? today : null;
+  }
+  return median(valid.length > quietHrrWindowDays
+      ? valid.sublist(valid.length - quietHrrWindowDays)
+      : valid);
+}
+
+/// A personal quiet-waking level and how many prior days back it.
+class QuietLevel {
+  final double hrr;
+  final int days;
+  bool get settled => days >= quietHrrSettledDays;
+  const QuietLevel(this.hrr, this.days);
+  Map<String, dynamic> toJson() =>
+      {'hrr': round6(hrr), 'days': days, 'settled': settled};
+}
+
+/// THIS user's quiet-waking level: the median of the trailing
+/// [quietHrrWindowDays] prior days' [dailyQuietWakingHrr] — the rolling
+/// personal median that function's doc asks for.
+///
+/// [priorDailyLevels] must be strictly BEFORE the day being scored, oldest →
+/// newest: scoring a day against its own median would subtract its own living
+/// (and, on a walking day, its own effort) from itself. Each must already be
+/// an eligible day — [dailyQuietWakingHrr] with `minMinutes:`
+/// [quietHrrTraitMinMinutes] — since a bare level carries no coverage to
+/// check here; the caller that persists the daily levels enforces it.
+///
+/// COLD START ABSTAINS. Below [quietHrrMinDays] valid days this is absent with
+/// the `need_baseline` grammar, never [quietWakingHrr]: that constant is a
+/// population figure for an input that is personal by definition, and passing
+/// it is what billed being awake as training load (MOT-03). 3–6 days is a real
+/// measurement with a wider error, disclosed by a lower confidence and
+/// [QuietLevel.settled] false.
+Metric<QuietLevel> personalQuietWakingHrr(List<double> priorDailyLevels) {
+  const inputs = ['quiet_waking_hrr_history'];
+  final valid = [
+    for (final q in priorDailyLevels)
+      if (q.isFinite && q > 0 && q <= maxQuietHrr) q,
+  ];
+  final w = valid.length > quietHrrWindowDays
+      ? valid.sublist(valid.length - quietHrrWindowDays)
+      : valid;
+  if (w.length < quietHrrMinDays) {
+    return Metric<QuietLevel>.absent(
+      tier: Tier.estimate,
+      inputs_used: inputs,
+      note: needBaselineNote(have: w.length, need: quietHrrMinDays),
+    );
+  }
+  final lvl = QuietLevel(median(w)!, w.length);
+  return Metric<QuietLevel>(
+    value: lvl,
+    confidence: lvl.settled ? 0.7 : 0.4,
     tier: Tier.estimate,
     inputs_used: inputs,
-    note: 'headline 0–21 strain = log map of TRIMP earned above the '
-        'quiet-waking baseline; wrist-HR estimate',
+    note: 'median of ${w.length} prior days of quiet waking',
   );
 }
 
@@ -332,7 +649,7 @@ Metric<double> strainScoreMetric(
 // TRIMP.
 
 // ════════════════════════════════════════════════════════════════════════════
-// StrainScorer — Banister TRIMP → 0–100 strain ("Effort").
+// StrainScorer — Banister TRIMP building blocks.
 // Implementation of published exercise-physiology methods.
 //
 //   1. Heart-Rate Reserve (Karvonen): HRR = HRmax − RHR.
@@ -341,41 +658,24 @@ Metric<double> strainScoreMetric(
 //      from the real timestamps and capped at the stream's median cadence so a
 //      gap is never counted as effort): sample contributes dur × x × y(x), with
 //      y = 0.64·e^(1.92x) (men) / 0.86·e^(1.67x) (women).
-//   4. strain = 100 × ln(TRIMP + 1) / ln(D), D = 7201.
+//
+// There is no strain scale here. The one strain is the 0–21
+// `strainScoreFromSeries` / `strainFromNetTrimp` path above, which weights with
+// [StrainScorer.banisterY]. A 0–100 "Effort" map (`trimpToStrain` /
+// `StrainScorer.strain` / `trimpStrain`) used to sit on top of these helpers —
+// the second scale the file header says is gone. Nothing displayed it, yet its
+// existence let a cadence check pass while measuring a number no screen shows.
 //
 // References: Karvonen 1957; Banister 1991 (y = 0.64·e^(1.92x) men /
 // 0.86·e^(1.67x) women); Tanaka 2001 (HRmax = 208 − 0.7·age).
 //
-// NOTE (steps/active-energy floor): strain is PURELY HR-derived
-// (Edwards/Banister TRIMP → log map). Steps and active calories are computed as
-// SEPARATE, independent daily metrics and are NEVER fused into, nor floor, the
-// strain score.
+// NOTE (steps/active-energy floor): TRIMP here is PURELY HR-derived. Steps and
+// active calories are computed as SEPARATE, independent daily metrics and are
+// NEVER fused into, nor floor, the strain score.
 // ════════════════════════════════════════════════════════════════════════════
 
-/// StrainScorer constants + the strain pipeline.
+/// StrainScorer constants + the Banister TRIMP helpers.
 class StrainScorer {
-  /// Minimum HR readings before computing strain on a DENSE stream (≈10 min @1Hz).
-  static const int minReadings = 600;
-
-  /// Sparse-stream acceptance (#482): a low-cadence strap also qualifies once the
-  /// HR series SPANS at least [minSpanSeconds] with a small sample floor.
-  static const int minSparseReadings = 20;
-
-  /// Wall-clock coverage (s) that qualifies a sparse stream (10 min).
-  static const int minSpanSeconds = 600;
-
-  /// Top of the strain ("Effort") scale (rescaled 21.0 → 100.0).
-  static const double maxStrain = 100.0;
-
-  /// Logarithmic-map denominator D = 7200 + 1.
-  ///
-  /// It was set from the Edwards daily ceiling (top weight 5 sustained 24 h =
-  /// 7200), and Edwards is gone (MOT-06). Kept unchanged anyway: the Banister
-  /// ceiling over the same 24 h is 1440 × 1 × y(1) = 6,293, within 15 % of it,
-  /// and this is a DISPLAY map — rescaling it would rescore every stored day for
-  /// no gain in truth.
-  static const double strainDenominator = 7201.0;
-
   /// Fallback per-sample duration (minutes) — 1 s at 1 Hz.
   static const double fallbackSampleMin = 1.0 / 60.0;
 
@@ -468,13 +768,14 @@ class StrainScorer {
   ///
   /// This replaces the old `sampleDurationMinutes`, which read ONE interval
   /// (the first two timestamps) and applied it to every sample — catastrophic
-  /// on exactly the sparse/irregular streams [minSparseReadings] admits: 21
-  /// samples over 20 min with the first two 1 s apart scored strain 8.08
-  /// instead of ~47, and a 1 Hz stream with a 5-min leading gap scored 104.
+  /// on sparse/irregular streams: 21 samples over 20 min with the first two
+  /// 1 s apart scored strain 8.08 instead of ~47, and a 1 Hz stream with a
+  /// 5-min leading gap scored 104.
   /// EMPTY when the stream's cadence cannot be measured — see
   /// [sampleCadenceSeconds]. Every duration here is a multiple of that cadence,
-  /// so an unmeasurable cadence is an unmeasurable effort, and [strain] turns
-  /// it into an absent metric rather than a small confident one.
+  /// so an unmeasurable cadence is an unmeasurable effort: a caller must turn
+  /// the empty list into an absent metric, never hand it to [banisterTRIMP]
+  /// (which credits [fallbackSampleMin] per sample when given no durations).
   static List<double> sampleDurationsMinutes(List<double> tsSec) {
     final n = tsSec.length;
     if (n == 0) return const [];
@@ -503,127 +804,6 @@ class StrainScorer {
     }
     return acc;
   }
-
-  // ── Logarithmic map ─────────────────────────────────────────────────────────
-
-  /// Map accumulated TRIMP onto [0, 100] via 100 × ln(TRIMP+1) / ln(D), 2 dp.
-  /// TRIMP ≤ 0 → 0; above the D−1 ceiling the score is CLAMPED at [maxStrain]
-  /// (it used to run off the top of its own documented range: TRIMP 14400 →
-  /// 107.8, while the sibling [strainScore] clamped correctly).
-  static double trimpToStrain(double trimp,
-      {double denominator = strainDenominator}) {
-    if (trimp <= 0) return 0;
-    final value = maxStrain * math.log(trimp + 1.0) / math.log(denominator);
-    final clamped = math.min(maxStrain, math.max(0.0, value));
-    return (clamped * 100).roundToDouble() / 100;
-  }
-
-  // ── TRIMP method ──────────────────────────────────────────────────────────────
-
-  /// Compute strain (0–100) from a time-ordered HR series. APPROXIMATE.
-  ///
-  /// [bpm] per-sample HR; [tsSec] their timestamps in SECONDS (same length).
-  /// Returns null when there isn't enough data to trust the number (fewer than
-  /// [minReadings] AND less than [minSpanSeconds] coverage), when [maxHR] is
-  /// missing, or when maxHR ≤ restingHR (invalid HRR).
-  ///
-  /// [maxHR] IS REQUIRED-AND-NULLABLE, and null means NO NUMBER (audit MOT-11).
-  /// It used to fall back to `defaultMaxHR()` = 190, a 220−age ceiling for a 30
-  /// y/o applied to whoever's wrist arrived — a fabricated anchor inside the
-  /// value, caught (if at all) by the caller. Honesty belongs at the source, so
-  /// that helper is gone too. `AutoWorkoutDetector` keeps its own 190 for the
-  /// "did you work out?" gate, which is a prompt, not a published number.
-  static double? strain(
-    List<double> bpm,
-    List<double> tsSec, {
-    required double? maxHR,
-    double restingHR = defaultRestingHR,
-    bool female = false,
-    double denominator = strainDenominator,
-  }) {
-    if (maxHR == null) return null;
-    final effMax = maxHR;
-    final bool enoughData;
-    if (bpm.length >= minReadings) {
-      enoughData = true;
-    } else if (bpm.length >= minSparseReadings) {
-      if (tsSec.isEmpty) {
-        enoughData = false;
-      } else {
-        var mn = tsSec[0], mx = tsSec[0];
-        for (final t in tsSec) {
-          if (t < mn) mn = t;
-          if (t > mx) mx = t;
-        }
-        enoughData = (mx - mn) >= minSpanSeconds;
-      }
-    } else {
-      enoughData = false;
-    }
-    if (!enoughData || effMax <= restingHR) return null;
-
-    final durations = sampleDurationsMinutes(tsSec);
-    // No measurable cadence ⇒ no durations ⇒ no effort. Must NOT fall through:
-    // `banisterTRIMP` credits `fallbackSampleMin` per sample when handed an
-    // empty list, which is the fabricated 1 s this abstention exists to stop.
-    if (durations.isEmpty) return null;
-    final trimp = banisterTRIMP(bpm, restingHR, effMax - restingHR, durations,
-        female: female);
-    return trimpToStrain(trimp, denominator: denominator);
-  }
-}
-
-/// Banister TRIMP strain ("Effort", 0–100) as a Metric, with the honesty
-/// envelope: absent when the gates fail (never fabricated).
-///
-/// [bpm] per-sample HR (bpm). [tsSec] timestamps (s), same length. [maxHr] /
-/// [restingHr] the personal anchors (HRmax resolved by the caller via
-/// [StrainScorer.estimateHRmax] / Tanaka). [sex] selects the Banister
-/// coefficient. The `method` parameter is gone with the Edwards path (MOT-06).
-Metric<double> trimpStrain(
-  List<double> bpm,
-  List<double> tsSec, {
-  double? maxHr,
-  double? restingHr,
-  Sex sex = Sex.male,
-}) {
-  const inputs = ['hr_series', 'resting_hr', 'max_hr'];
-  // used to fall back to StrainScorer.defaultRestingHR/defaultMaxHR when
-  // these were omitted, which fed a made-up anchor into a confident-looking
-  // ESTIMATE score with nothing telling anyone it wasn't a real anchor. those
-  // defaults are for AutoWorkoutDetector's internal gate, not for this public
-  // honesty-wrapped function - if we don't actually have the person's real
-  // anchors, we don't have a real number either.
-  if (maxHr == null || restingHr == null) {
-    return const Metric<double>.absent(
-      tier: Tier.estimate,
-      inputs_used: inputs,
-      note: 'needs a real maxHr and restingHr, not fabricated defaults',
-    );
-  }
-  final s = StrainScorer.strain(
-    bpm,
-    tsSec,
-    maxHR: maxHr,
-    restingHR: restingHr,
-    female: sex == Sex.female,
-  );
-  if (s == null) {
-    return const Metric<double>.absent(
-      tier: Tier.estimate,
-      inputs_used: inputs,
-      note:
-          'strain needs ≥600 HR samples (or ≥20 spanning ≥600 s) and HRmax>RHR',
-    );
-  }
-  return Metric<double>(
-    value: s,
-    confidence: 0.6,
-    tier: Tier.estimate,
-    inputs_used: inputs,
-    note: 'Banister TRIMP → 0–100 strain '
-        '(100·ln(TRIMP+1)/ln(7201)); wrist-HR ESTIMATE, not clinical',
-  );
 }
 
 class LoadState {
@@ -645,7 +825,8 @@ const int ctlAtlMinDays = 14;
 
 /// CTL/ATL/TSB from a time-ordered daily-TRIMP series (oldest→newest).
 /// EWMA with time constants 42 d (CTL) and 7 d (ATL): λ = 1 − e^(−1/τ).
-/// A missing day contributes a 0-load impulse (rest day) — the EWMA decays.
+/// An observed rest day is 0 load and decays the EWMA. Unknown/non-finite
+/// daily load abstains; it is never substituted with a rest day.
 ///
 /// SEEDING (Banister 1975 impulse-response; the load before the record started
 /// is UNKNOWN): both accumulators used to be seeded at `dailyTrimp.first`,
@@ -661,32 +842,13 @@ Metric<LoadState> ctlAtlTsb(List<double> dailyTrimp,
     double atlDays = 7,
     int minDays = ctlAtlMinDays,
     int primeDays = 7}) {
-  const inputs = ['daily_trimp'];
-  if (dailyTrimp.length < minDays) {
-    return Metric<LoadState>.absent(
-      tier: Tier.estimate,
-      inputs_used: inputs,
-      note: needBaselineNote(have: dailyTrimp.length, need: minDays),
-    );
-  }
-  final lc = 1 - math.exp(-1 / ctlDays);
-  final la = 1 - math.exp(-1 / atlDays);
-  final prime = math.min(math.max(primeDays, 1), dailyTrimp.length);
-  final seed = mean(dailyTrimp.sublist(0, prime))!;
-  var ctl = seed;
-  var atl = seed;
-  for (var i = prime; i < dailyTrimp.length; i++) {
-    ctl = ctl + lc * (dailyTrimp[i] - ctl);
-    atl = atl + la * (dailyTrimp[i] - atl);
-  }
-  final conf = (dailyTrimp.length / 42.0).clamp(0.3, 0.85);
-  return Metric<LoadState>(
-    value: LoadState(ctl, atl, ctl - atl),
-    confidence: conf,
-    tier: Tier.estimate,
-    inputs_used: inputs,
-    note:
-        'Banister CTL(42d)/ATL(7d)/TSB, primed from the first $prime observed '
-        'days; descriptive load, not injury risk',
-  );
+  // Runs [ctlAtlTsbAggregator] over the whole series in one slice. The
+  // aggregator holds the abstain rule (below [minDays]), the prime mean of the
+  // first [primeDays] days and the EWMA over the remainder.
+  return ctlAtlTsbAggregator(
+          ctlDays: ctlDays,
+          atlDays: atlDays,
+          minDays: minDays,
+          primeDays: primeDays)
+      .run(DoubleColumn(Float64List.fromList(dailyTrimp)));
 }

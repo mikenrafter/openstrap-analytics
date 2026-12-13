@@ -81,12 +81,15 @@ void minuteClose(MinuteMetrics actual, List<int> keys, List<double> hr,
     Sex sex = Sex.male,
     WorkoutUserProfile? profile,
     int dayMinutes = 1440,
-    double? quietHrr = .12}) {
+    double? quietHrr = .12,
+    bool quietSettled = false}) {
   final trimp = banisterTrimp(hr, restingHr: rhr, maxHr: maxHr, sex: sex);
-  final strain = strainScoreMetric(trimp.value,
-      wakeMinutes: hr.length.toDouble(),
+  final strain = strainScoreFromSeries(hr,
+      restingHr: rhr,
+      maxHr: maxHr,
       quietHrr: quietHrr,
-      female: sex == Sex.female);
+      sex: sex,
+      quietSettled: quietSettled);
   metricEnvelope(actual.trimp, trimp);
   numberClose(actual.trimp.value, trimp.value);
   metricEnvelope(actual.strain, strain);

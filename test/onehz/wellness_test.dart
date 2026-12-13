@@ -16,6 +16,10 @@ import 'package:test/test.dart';
 import 'package:openstrap_analytics/src/onehz/wellness/wellness.dart';
 import 'package:openstrap_protocol/openstrap_protocol.dart';
 
+// The synthetic series below put their phase on the UTC epoch grid; pin the
+// local offset to zero so they do not depend on the machine's time zone.
+int _utc(int _) => 0;
+
 void main() {
   // -------------------------------------------------------------------------
   // 1. Relative skin-temp circadian — cosinor recovers an injected phase.
@@ -33,7 +37,8 @@ void main() {
             2000 + 300 * math.cos(2 * math.pi / 24 * (tHours - peakHour));
         samples.add(AdcSample(tMs, adc));
       }
-      final m = tempCircadian(samples, deviceFamily: 'gen4', epochMin: 60);
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc);
       expect(m.present, isTrue);
       expect(m.tier, Tier.relative);
       final fit = m.value!.cosinorFit!;
@@ -44,6 +49,93 @@ void main() {
       final np = m.value!.nonparam!;
       expect(np.interdailyStability, greaterThan(0.7));
       expect(np.intradailyVariability, lessThan(0.5));
+    });
+
+    test('acrophase and IS bins are local clock time, not UTC', () {
+      // UTC+5:30 user whose wrist temp peaks at 03:00 LOCAL = 21:30 UTC.
+      const off = 19800;
+      const peakLocal = 3.0;
+      final samples = <AdcSample>[];
+      // 7 days @ 1 sample / 5 min, starting at a UTC midnight.
+      final t0 = DateTime.utc(2026, 3, 1).millisecondsSinceEpoch.toDouble();
+      for (var i = 0; i < 7 * 24 * 12; i++) {
+        final tMs = t0 + i * 5 * 60 * 1000.0;
+        final localH = ((tMs / 1000 + off) / 3600) % 24;
+        final adc =
+            2000 + 300 * math.cos(2 * math.pi / 24 * (localH - peakLocal));
+        samples.add(AdcSample(tMs, adc));
+      }
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: (_) => off);
+      expect(m.value!.cosinorFit!.acrophaseHours, closeTo(peakLocal, 0.1));
+    });
+
+    test('a DST change inside the record does not blur IS', () {
+      // Peak at 03:00 local throughout; the offset steps +1 h mid-record. On a
+      // UTC grid the second half's profile lands an hour late.
+      final t0 = DateTime.utc(2026, 3, 1).millisecondsSinceEpoch.toDouble();
+      final switchMs = t0 + 7 * 24 * 3600 * 1000.0;
+      int offAt(int s) => s * 1000 < switchMs ? 0 : 3600;
+      // Square wave on the local clock: hour-aligned plateaus, so an exact
+      // local grid gives IS == 1 and any 1 h misalignment gives IS < 1.
+      final samples = <AdcSample>[];
+      for (var i = 0; i < 14 * 24 * 12; i++) {
+        final tMs = t0 + i * 5 * 60 * 1000.0;
+        final localH = ((tMs / 1000 + offAt((tMs / 1000).floor())) / 3600) % 24;
+        samples.add(AdcSample(tMs, localH < 8 ? 2300 : 2000));
+      }
+      final local = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: offAt);
+      expect(local.value!.nonparam!.interdailyStability, closeTo(1.0, 1e-9));
+    });
+
+    test('REGRESSION: a repeated fall-back hour stays two epochs', () {
+      // One sample per UTC hour, offset +1 h then 0 h (fall-back), so local
+      // 01:00 occurs twice. Each hour carries its own value; IV must be the
+      // IV of that hourly series, with both 01:00 epochs in it.
+      final t0 = DateTime.utc(2026, 10, 1).millisecondsSinceEpoch.toDouble();
+      final switchMs = t0 + 2 * 24 * 3600 * 1000.0 + 1 * 3600 * 1000.0;
+      int offAt(int s) => s * 1000 < switchMs ? 3600 : 0;
+      final vals = <double>[];
+      final samples = <AdcSample>[];
+      for (var i = 0; i < 4 * 24; i++) {
+        final tMs = t0 + i * 3600 * 1000.0;
+        final v = 2000 + 100 * math.sin(i * 1.7) + (i % 5) * 13.0;
+        vals.add(v);
+        samples.add(AdcSample(tMs, v));
+      }
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: offAt);
+      final grand = vals.reduce((a, b) => a + b) / vals.length;
+      var diffSq = 0.0, varTot = 0.0;
+      for (var i = 1; i < vals.length; i++) {
+        diffSq += math.pow(vals[i] - vals[i - 1], 2);
+      }
+      for (final v in vals) {
+        varTot += math.pow(v - grand, 2);
+      }
+      final expectedIv = (diffSq / (vals.length - 1)) / (varTot / vals.length);
+      expect(
+          m.value!.nonparam!.intradailyVariability, closeTo(expectedIv, 1e-9));
+    });
+
+    test('REGRESSION: a fit with no resolvable phase is not reported', () {
+      // A pure 12-h rhythm over whole days has no 24-h component, so the
+      // zero-amplitude test cannot reject and the acrophase is undefined. The
+      // nonparametric half still has variance to work with.
+      final samples = <AdcSample>[];
+      for (var i = 0; i < 4 * 24 * 6; i++) {
+        final tMs = i * 10 * 60 * 1000.0;
+        final h = tMs / 3.6e6;
+        samples
+            .add(AdcSample(tMs, 2000 + 300 * math.cos(2 * math.pi * h / 12)));
+      }
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc);
+      expect(m.present, isTrue);
+      expect(m.value!.cosinorFit, isNull);
+      expect(m.value!.nonparam, isNotNull);
+      expect(m.confidence, 0.3);
     });
 
     test('RD-14: IS is taken about the GRAND mean, not the profile mean', () {
@@ -64,7 +156,8 @@ void main() {
           }
         }
       }
-      final np = tempCircadian(samples, deviceFamily: 'gen4', epochMin: 60)
+      final np = tempCircadian(samples,
+              deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc)
           .value!
           .nonparam!;
       // van Someren's IS puts BOTH variances about the grand mean. Using the
@@ -86,13 +179,13 @@ void main() {
           if (h == 3) continue;
           for (var k = 0; k < 6; k++) {
             final tHours = day * 24.0 + h + k / 6.0;
-            final adc =
-                2000 + 150 * math.cos(2 * math.pi / 24 * (tHours - 4));
+            final adc = 2000 + 150 * math.cos(2 * math.pi / 24 * (tHours - 4));
             samples.add(AdcSample(tHours * 3.6e6, adc));
           }
         }
       }
-      final np = tempCircadian(samples, deviceFamily: 'gen4', epochMin: 60)
+      final np = tempCircadian(samples,
+              deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc)
           .value!
           .nonparam!;
       // Correct value with divisor = epochsPerDay; strictly less than the
@@ -109,7 +202,8 @@ void main() {
         samples.add(
             AdcSample(tMs, 2000 + 300 * math.cos(2 * math.pi / 24 * tHours)));
       }
-      final m = tempCircadian(samples, deviceFamily: 'gen4', epochMin: 60);
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc);
       final j = m.value!.nonparam!.toJson();
       // Not "absent when unobserved" — absent from the shape entirely, because
       // RA on a median-centred series divides by a quantity that crosses zero.
@@ -137,6 +231,17 @@ void main() {
           'adc_counts');
       expect(
           tempCircadian(samples, deviceFamily: 'gen5').value!.unit, 'centi_c');
+      // A ring has no motion gate: an accel list it is handed is not read,
+      // so it is not named as an input.
+      final still = [for (final s in samples) AccelSample(s.tsMs, 0, 0, 1)];
+      expect(
+          tempCircadian(samples, deviceFamily: 'oura', accel: still)
+              .inputs_used,
+          isNot(contains('accel')));
+      expect(
+          tempCircadian(samples, deviceFamily: 'gen4', accel: still)
+              .inputs_used,
+          contains('accel'));
       for (final id in [null, '', 'imported']) {
         final m = tempCircadian(samples, deviceFamily: id);
         expect(m.present, isFalse, reason: 'id=$id');
@@ -183,15 +288,16 @@ void main() {
       // 3 days of an identical ADC reading -> varTot == 0 and diffN's
       // squared-difference sum == 0. IS/IV are both undefined divisions by
       // zero here, not "perfectly stable / perfectly regular" measurements.
-      // The cosinor half can still fit a (degenerate) phase on flat input,
-      // so the overall Metric stays present — it's specifically `nonparam`
-      // that must come back null instead of IS=0.0/IV=0.0.
+      // The cosinor half has no resolvable phase on flat input either, so
+      // nothing is left to report and the whole metric is absent.
       final samples = <AdcSample>[
         for (var i = 0; i < 3 * 24 * 6; i++)
           AdcSample(i * 10 * 60 * 1000.0, 2000.0),
       ];
-      final m = tempCircadian(samples, deviceFamily: 'gen4', epochMin: 60);
-      expect(m.value!.nonparam, isNull);
+      final m = tempCircadian(samples,
+          deviceFamily: 'gen4', epochMin: 60, tzOffsetResolver: _utc);
+      expect(m.present, isFalse);
+      expect(m.value, isNull);
     });
   });
 
@@ -243,6 +349,33 @@ void main() {
       expect(out.last.flag, TempFlag.normal);
       expect(out.last.z, isNull);
       expect(out.last.confidence, 0);
+    });
+
+    test('a short unscored gap carries the elevated run', () {
+      // Fever nights with an unscored night between each (strap re-seated,
+      // ambient-excluded): the run must survive the holes.
+      final temp = <double?>[
+        for (var i = 0; i < 14; i++) 2000.0 + (i.isEven ? 3 : -3),
+        2060, null, 2065, null, 2070,
+      ];
+      final out = tempIllnessFlag(dates(temp.length), temp,
+          baselineDays: 21, zThresh: 2.0, persistDays: 2, minBaseline: 7);
+      expect(out[14].flag, TempFlag.normal);
+      expect(out[15].z, isNull);
+      expect(out[16].flag, TempFlag.elevated);
+      expect(out[18].flag, TempFlag.elevated);
+    });
+
+    test('a long unscored gap still ends the elevated run', () {
+      final temp = <double?>[
+        for (var i = 0; i < 14; i++) 2000.0 + (i.isEven ? 3 : -3),
+        2060, null, null, null, 2065,
+      ];
+      final out = tempIllnessFlag(dates(temp.length), temp,
+          baselineDays: 21, zThresh: 2.0, persistDays: 2, minBaseline: 7);
+      // Gap of 4 calendar days > 1 + maxGapNights: a fresh single night.
+      expect(out.last.z, isNotNull);
+      expect(out.last.flag, TempFlag.normal);
     });
   });
 
@@ -311,6 +444,33 @@ void main() {
       expect(out[21].drivers.first.label, 'RHR');
     });
 
+    test('persistence run carries across an unscored night', () {
+      final feats = <AnomalyFeatures>[
+        for (var i = 0; i < 20; i++) normalNight(),
+        AnomalyFeatures(rhr: 75, hrv: 4.0, temp: 2000, resp: 14),
+        AnomalyFeatures(rhr: 55), // one feature only, abstains
+        AnomalyFeatures(rhr: 76, hrv: 4.0, temp: 2000, resp: 14),
+      ];
+      final out = multivariateAnomaly(dates(feats.length), feats,
+          baselineDays: 28, minBaseline: 10, persistDays: 2);
+      expect(out[20].candidate, isTrue);
+      expect(out[22].flagged, isTrue);
+    });
+
+    test('a long unscored gap still ends the persistence run', () {
+      final feats = <AnomalyFeatures>[
+        for (var i = 0; i < 20; i++) normalNight(),
+        AnomalyFeatures(rhr: 75, hrv: 4.0, temp: 2000, resp: 14),
+        for (var i = 0; i < 3; i++) AnomalyFeatures(rhr: 55),
+        AnomalyFeatures(rhr: 76, hrv: 4.0, temp: 2000, resp: 14),
+      ];
+      final out = multivariateAnomaly(dates(feats.length), feats,
+          baselineDays: 28, minBaseline: 10, persistDays: 2);
+      expect(out[20].candidate, isTrue);
+      expect(out[24].candidate, isTrue);
+      expect(out[24].flagged, isFalse);
+    });
+
     test('does NOT cry wolf on a normal series', () {
       final feats = [for (var i = 0; i < 25; i++) normalNight()];
       final out = multivariateAnomaly(dates(feats.length), feats,
@@ -329,6 +489,70 @@ void main() {
           baselineDays: 28, minBaseline: 10, persistDays: 2);
       expect(out[20].candidate, isTrue);
       expect(out[20].flagged, isFalse, reason: 'one night cannot flag');
+    });
+
+    test('a run of unusually GOOD nights is not an illness anomaly', () {
+      // Recovery after a holiday / deload: RHR well down, HRV well up, resp
+      // down. Every oriented deviation points the healthy way, so the
+      // one-sided {RHR↑, HRV↓, temp↑, resp↑} detector must stay quiet.
+      final r = math.Random(11);
+      double g() {
+        final u1 = 1 - r.nextDouble(), u2 = r.nextDouble();
+        return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2);
+      }
+
+      final feats = <AnomalyFeatures>[
+        for (var i = 0; i < 60; i++)
+          AnomalyFeatures(
+              rhr: (55 + 1.5 * g()).roundToDouble(),
+              hrv: 60 + 6 * g(),
+              resp: 14.5 + 0.4 * g()),
+        for (var i = 0; i < 3; i++)
+          const AnomalyFeatures(rhr: 47, hrv: 95, resp: 12.8),
+      ];
+      final out = multivariateAnomaly(dates(feats.length), feats,
+          baselineDays: 28, minBaseline: 10, persistDays: 2);
+      for (var i = 60; i < 63; i++) {
+        expect(out[i].mahalanobis, isNotNull);
+        expect(out[i].candidate, isFalse, reason: 'night $i improved');
+        expect(out[i].flagged, isFalse, reason: 'night $i improved');
+        // The drivers still report the signed (healthy) deviation.
+        expect(out[i].drivers.every((d) => d.contribution < 0), isTrue);
+      }
+    });
+
+    test('clamping a healthy-side z never raises d² above the two-sided one',
+        () {
+      // Temp and resp anti-correlated in the baseline, so the inverse
+      // correlation has a positive off-diagonal. Tonight temp is well up and
+      // resp well down: zeroing resp's negative z removes a negative cross
+      // term, which on its own pushes d² past a gate the two-sided distance
+      // (the one the inflation table was measured on) stays under.
+      final r = math.Random(7);
+      double g() {
+        final u1 = r.nextDouble() + 1e-12, u2 = r.nextDouble();
+        return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2);
+      }
+
+      final feats = <AnomalyFeatures>[];
+      for (var k = 0; k < 28; k++) {
+        final u = g(), w = g();
+        feats.add(
+            AnomalyFeatures(temp: 100 + 2 * u, resp: 15 + (-0.6 * u + 0.8 * w)));
+      }
+      for (var k = 28; k < 30; k++) {
+        final win = feats.sublist(k - 28, k);
+        final tc = [for (final f in win) f.temp!];
+        final rc = [for (final f in win) f.resp!];
+        feats.add(AnomalyFeatures(
+            temp: median(tc)! + 5 * mad(tc)!,
+            resp: median(rc)! - 3 * mad(rc)!));
+      }
+      final out = multivariateAnomaly(dates(feats.length), feats);
+      for (var i = 28; i < 30; i++) {
+        expect(out[i].candidate, isFalse, reason: 'night $i');
+        expect(out[i].flagged, isFalse, reason: 'night $i');
+      }
     });
   });
 
@@ -505,6 +729,29 @@ void main() {
       expect(cusumChangePoints(x, dates: contiguous, h: 5.0),
           hasLength(cusumChangePoints(x, h: 5.0).length));
     });
+
+    // A one-night gap every week (the band charging overnight) used to restart
+    // the regime on every gap, so the baseline never reached minBaseline and a
+    // sustained shift was never reported with dates passed.
+    test('a weekly one-night gap keeps the baseline (short gaps)', () {
+      const noise10 = <double>[0, 1, -1, 2, -2, 1, -1, 0, 2, -2];
+      String day(int n) => DateTime.utc(2026, 1, 1)
+          .add(Duration(days: n))
+          .toIso8601String()
+          .substring(0, 10);
+      final x = <double>[];
+      final dates = <String>[];
+      for (var d = 0; d < 120; d++) {
+        if (d % 7 == 6) continue; // charging night
+        x.add((d < 60 ? 55.0 : 63.0) + noise10[d % 10]);
+        dates.add(day(d));
+      }
+      final dets = cusumChangePoints(x, dates: dates, h: 5.0);
+      expect(dets, hasLength(1));
+      expect(dets.single.direction, 1);
+      expect(
+          dates[dets.single.index].compareTo(day(60)), greaterThanOrEqualTo(0));
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -581,7 +828,20 @@ void main() {
       // is asserted as a refusal in its own test below. The rescue itself is
       // unchanged; only a baseline with resolvable dispersion reaches it.
       final tightBase = <double>[
-        52, 52, 52, 52, 52, 52, 52, 52, 52, 52, 52, 49, 55, 53
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        52,
+        49,
+        55,
+        53
       ];
       // minInputs:1 — the subject here is the MAD==0 rescue, not the RD-04
       // minimum-inputs gate (which has its own test below).
@@ -605,8 +865,9 @@ void main() {
       // The measured production failure: [58,58,59] bpm + a 52 bpm night =>
       // MAD 0 => mean/SD fallback on an SD of 0.577 bpm => z = -10.97 =>
       // readiness 99.949 at confidence 0.60. Maximal recovery out of 6 bpm.
-      final m = readinessComposite([rhrInput(52.0, <double>[58, 58, 59])],
-          minInputs: 1, minWeightSum: 0.0);
+      final m = readinessComposite([
+        rhrInput(52.0, <double>[58, 58, 59])
+      ], minInputs: 1, minWeightSum: 0.0);
       expect(m.present, isFalse, reason: 'was: 99.949 at confidence 0.60');
       expect(m.note, contains('need_baseline:have=3,need=14'));
     });
@@ -619,7 +880,20 @@ void main() {
       // clamp (a bounded-but-wrong score at confidence 0.60 is harder to catch
       // than an absurd one).
       final base = <double>[
-        58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 58, 59
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        58,
+        59
       ];
       final m = readinessComposite([rhrInput(52.0, base)],
           minInputs: 1, minWeightSum: 0.0);
@@ -763,6 +1037,34 @@ void main() {
   // REGRESSION: degenerate (zero-dispersion) baseline columns must be dropped,
   // not floored to an epsilon scale.
   // -------------------------------------------------------------------------
+  group('multivariateAnomaly — correlation alignment (regression)', () {
+    test('a sparse temp column does not force the identity correlation', () {
+      // RHR and HRV move together (one autonomic axis). Tonight has only
+      // those two. PRE-FIX baseline rows needed all four features, so with
+      // temp/resp missing the correlation fell back to the identity and the
+      // shared shift was counted twice.
+      List<AnomalyFeatures> series({required bool withTempResp}) {
+        final f = <AnomalyFeatures>[];
+        for (var i = 0; i < 28; i++) {
+          final rhr = 58.0 + (i % 5 - 2) * 2;
+          f.add(AnomalyFeatures(
+              rhr: rhr,
+              hrv: 50 - (rhr - 58) * 1.5 + (i % 3 - 1) * 0.5,
+              temp: withTempResp ? 2000.0 + (i % 4) * 3 : null,
+              resp: withTempResp ? 14.0 + (i % 7) * 0.2 : null));
+        }
+        f.add(const AnomalyFeatures(rhr: 66, hrv: 38));
+        return f;
+      }
+
+      final dates = [for (var i = 0; i < 29; i++) 'd$i'];
+      final full = multivariateAnomaly(dates, series(withTempResp: true));
+      final sparse = multivariateAnomaly(dates, series(withTempResp: false));
+      expect(full[28].mahalanobis, isNotNull);
+      expect(sparse[28].mahalanobis, closeTo(full[28].mahalanobis!, 1e-9));
+    });
+  });
+
   group('multivariateAnomaly — degenerate baseline (regression)', () {
     test(
         'an exactly-constant baseline column is DROPPED, never floored to 1e-6',
@@ -817,8 +1119,7 @@ void main() {
       final feats = <AnomalyFeatures>[
         for (var i = 0; i < 12; i++)
           AnomalyFeatures(
-              rhr: i == 5 ? 59 : 58,
-              hrv: 40.0 + (i.isEven ? 1.0 : -1.0)),
+              rhr: i == 5 ? 59 : 58, hrv: 40.0 + (i.isEven ? 1.0 : -1.0)),
         const AnomalyFeatures(rhr: 60, hrv: 40.0), // ordinary 2-bpm move
       ];
       final dates = [for (var i = 0; i < feats.length; i++) 'd$i'];
@@ -847,7 +1148,20 @@ void main() {
       // so the baseline still has more than 1 bpm of SD — below that the input
       // is refused outright rather than scored (A4).
       final base = <double>[
-        55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 58, 51
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        55,
+        58,
+        51
       ];
       final m = readinessComposite([rhrInput(60, base)],
           minInputs: 1, minWeightSum: 0.0);
@@ -859,7 +1173,20 @@ void main() {
 
     test('a dispersed baseline still discloses robust-z (median+MAD)', () {
       final base = <double>[
-        50, 52, 54, 56, 58, 60, 62, 51, 53, 55, 57, 59, 61, 63
+        50,
+        52,
+        54,
+        56,
+        58,
+        60,
+        62,
+        51,
+        53,
+        55,
+        57,
+        59,
+        61,
+        63
       ];
       final m = readinessComposite([rhrInput(70, base)],
           minInputs: 1, minWeightSum: 0.0);
@@ -946,6 +1273,186 @@ void main() {
           deviceFamily: 'gen4');
       expect(m.present, isFalse);
       expect(m.note, 'need_baseline:have=30,need=60');
+    });
+  });
+
+  // gen4 on the u16@72 candidate (edge algo 146): its own 20-count band,
+  // measured on 5 real WHOOP 4.0 nights. Shapes below are those nights':
+  // a ~340-count plateau with up to ~15 counts of overnight rhythm, a strap
+  // that starts ~70 counts cold and settles within minutes, and a 115-minute
+  // off-body segment ~58 counts low.
+  group('nightlySkinTemp gen4_u16_72 (measured band)', () {
+    List<AdcSample> night({int coldSec = 0, int dip = 15}) => [
+          for (var i = 0; i < 21600; i++)
+            AdcSample(
+                i * 1000.0,
+                (i >= 3600 && i < 3600 + coldSec)
+                    ? 282.0
+                    : 340.0 - dip * (i % 7200) / 7200),
+        ];
+
+    test('a clean night with its overnight rhythm keeps every sample', () {
+      final m = nightlySkinTemp(night(), deviceFamily: 'gen4_u16_72');
+      expect(m.present, isTrue, reason: m.note);
+      expect(m.value!.settledFraction, 1.0);
+      expect(m.value!.unit, 'adc_counts');
+    });
+
+    test('a 115-minute off-body segment REFUSES the night', () {
+      final m = nightlySkinTemp(night(coldSec: 6900, dip: 0),
+          deviceFamily: 'gen4_u16_72');
+      expect(m.present, isFalse);
+      expect(m.note, startsWith('unsettled_skin_temp:settled=0.680556'));
+    });
+
+    test('a warm-up after the don is trimmed, the rest is kept', () {
+      // 6 minutes rising linearly from 270 to the 340 plateau.
+      final s = [
+        for (var i = 0; i < 21600; i++)
+          AdcSample(i * 1000.0, i < 360 ? 270.0 + 70.0 * i / 360 : 340.0),
+      ];
+      final m = nightlySkinTemp(s, deviceFamily: 'gen4_u16_72');
+      expect(m.present, isTrue, reason: m.note);
+      // Below 320 (= 340 - 20) for the first 257 seconds.
+      expect(m.value!.settledFraction, closeTo(1 - 258 / 21600, 1e-9));
+      expect(m.value!.mean, closeTo(340.0, 0.1));
+    });
+
+    test('it does not borrow the u16@68 band: 30 counts low is not skin', () {
+      final s = [
+        for (var i = 0; i < 21600; i++)
+          AdcSample(i * 1000.0, i < 2160 ? 310.0 : 340.0),
+      ];
+      final u72 = nightlySkinTemp(s, deviceFamily: 'gen4_u16_72');
+      final u68 = nightlySkinTemp(s, deviceFamily: 'gen4');
+      expect(u72.value!.settledFraction, closeTo(0.9, 1e-9));
+      expect(u68.value!.settledFraction, 1.0);
+    });
+  });
+
+  // The rings' PROVISIONAL settle band (temp_circadian.dart `_tempCal`), set
+  // on synthetic nights since no real ring night exists yet. A night is 90
+  // five-minute records in centi-°C: a plateau with a slow drift and ±0.2 °C
+  // jitter, entered through a half-hour vasodilation ramp from 1.5 °C below.
+  group('ring settle band (synthetic, provisional)', () {
+    List<AdcSample> ringNight({
+      double plateau = 3520,
+      int coldFrom = 0,
+      int coldRecords = 0,
+      double coldDrop = 300,
+    }) =>
+        [
+          for (var i = 0; i < 90; i++)
+            AdcSample(
+              i * 300000.0,
+              (i >= coldFrom && i < coldFrom + coldRecords)
+                  ? plateau - coldDrop
+                  : plateau -
+                      (i < 6 ? 150.0 * (6 - i) / 6 : 0.0) + // onset ramp
+                      30.0 * math.sin(i / 90 * math.pi) + // slow drift
+                      (i % 3 - 1) * 20.0, // jitter
+            ),
+        ];
+
+    test('every clean night stays whole, at half confidence', () {
+      for (final fam in ['ultrahuman', 'colmi']) {
+        for (final plateau in [3350.0, 3520.0, 3600.0]) {
+          final m = nightlySkinTemp(ringNight(plateau: plateau),
+              deviceFamily: fam, minSamples: 12);
+          expect(m.present, isTrue, reason: m.note);
+          expect(m.value!.settledFraction, greaterThanOrEqualTo(0.95));
+          expect(m.value!.provisional, isTrue);
+          expect(m.confidence, lessThanOrEqualTo(0.5));
+          expect(m.value!.toJson()['provisional'], isTrue);
+        }
+      }
+    });
+
+    test('a cold segment 2 °C or more low is trimmed, 25 % of one refuses', () {
+      for (final drop in [200.0, 300.0, 500.0]) {
+        final m = nightlySkinTemp(
+            ringNight(coldFrom: 30, coldRecords: 12, coldDrop: drop),
+            deviceFamily: 'ultrahuman',
+            minSamples: 12);
+        expect(m.present, isTrue, reason: m.note);
+        // All 12 cold records go; the coolest onset record may go with them.
+        expect(m.value!.settledFraction, inInclusiveRange(77 / 90, 78 / 90));
+        expect(m.value!.mean, greaterThan(3480));
+      }
+      final cold = nightlySkinTemp(
+          ringNight(coldFrom: 30, coldRecords: 23, coldDrop: 300),
+          deviceFamily: 'colmi',
+          minSamples: 12);
+      expect(cold.present, isFalse);
+      expect(cold.note, startsWith('unsettled_skin_temp:'));
+    });
+
+    // A cold record has to clear the band by a margin, and a settled one sit
+    // inside it by a margin: neither side rests on a value placed on the edge.
+    test('the band has room on both sides of a clean night', () {
+      for (final fam in ['ultrahuman', 'colmi']) {
+        // A gentler 1 °C onset keeps every record.
+        final soft = [
+          for (final s in ringNight())
+            AdcSample(
+                s.tsMs,
+                s.adc +
+                    (s.tsMs < 6 * 300000
+                        ? 50.0 * (6 - s.tsMs / 300000) / 6
+                        : 0.0))
+        ];
+        final m = nightlySkinTemp(soft, deviceFamily: fam, minSamples: 12);
+        expect(m.value!.settledFraction, 1.0, reason: fam);
+        // A ring 1.8 °C low for an hour (well past the band) is all trimmed.
+        final c = nightlySkinTemp(
+            ringNight(coldFrom: 40, coldRecords: 12, coldDrop: 180),
+            deviceFamily: fam,
+            minSamples: 12);
+        expect(c.value!.settledFraction, lessThanOrEqualTo(78 / 90));
+      }
+    });
+
+    // Colmi's real shape: one reading per 30-minute slot, repeated on each of
+    // the slot's six 5-minute HR rows, so one cold slot is six identical lows.
+    List<AdcSample> colmiNight({Set<int> coldSlots = const {}}) => [
+          for (var j = 0; j < 15; j++)
+            for (var k = 0; k < 6; k++)
+              AdcSample(
+                (j * 6 + k) * 300000.0,
+                coldSlots.contains(j)
+                    ? 3520.0 - 300
+                    : 3520.0 -
+                        (j == 0 ? 100.0 : 0.0) + // onset slot
+                        30.0 * math.sin(j / 15 * math.pi) +
+                        (j % 3 - 1) * 20.0,
+              ),
+        ];
+
+    test('Colmi slots: one cold slot drops its six rows, four refuse', () {
+      expect(
+          nightlySkinTemp(colmiNight(), deviceFamily: 'colmi', minSamples: 12)
+              .value!
+              .settledFraction,
+          1.0);
+      expect(
+          nightlySkinTemp(colmiNight(coldSlots: {7}),
+                  deviceFamily: 'colmi', minSamples: 12)
+              .value!
+              .settledFraction,
+          84 / 90);
+      final cold = nightlySkinTemp(colmiNight(coldSlots: {5, 6, 7, 8}),
+          deviceFamily: 'colmi', minSamples: 12);
+      expect(cold.present, isFalse);
+      expect(cold.note, startsWith('unsettled_skin_temp:'));
+    });
+
+    test('gen4 is not provisional and keeps its JSON', () {
+      final m = nightlySkinTemp(
+          [for (var i = 0; i < 100; i++) AdcSample(i * 1000.0, 805.0)],
+          deviceFamily: 'gen4');
+      expect(m.value!.provisional, isFalse);
+      expect(m.confidence, 1.0);
+      expect(m.value!.toJson().containsKey('provisional'), isFalse);
     });
   });
 
@@ -1094,6 +1601,50 @@ void main() {
       expect(bare.last.candidate, isTrue);
       expect(widened.last.candidate, isFalse,
           reason: 'a MAD over ten nights is not a known scale');
+    });
+  });
+
+  group('multivariateAnomaly one-sided clamp (regression)', () {
+    test('an improving feature cannot raise d2 above the two-sided distance',
+        () {
+      // Resp negatively coupled to RHR across the baseline, so the robust
+      // correlation is strongly negative. Tonight RHR is high (illness side)
+      // and resp is well below its median (the good side). Zeroing the good
+      // component used to drop the negative cross term and inflate d2 above
+      // the neutral-resp night and over the gate.
+      double noise(int i) =>
+          math.sin(i * 1.7) +
+          0.6 * math.sin(i * 0.31) +
+          0.4 * math.cos(i * 2.9);
+      final base = <AnomalyFeatures>[
+        for (var i = 0; i < 28; i++)
+          () {
+            final rhr = (60 + 2 * noise(i)).roundToDouble();
+            return AnomalyFeatures(
+                rhr: rhr, resp: 15 - 0.25 * (rhr - 60) + 0.2 * noise(i + 50));
+          }(),
+      ];
+      final dates = [
+        for (var i = 0; i < 29; i++)
+          DateTime.utc(2026, 9, 1)
+              .add(Duration(days: i))
+              .toIso8601String()
+              .substring(0, 10)
+      ];
+      double d2(double resp) {
+        final out = multivariateAnomaly(
+            dates, [...base, AnomalyFeatures(rhr: 66, resp: resp)]);
+        final m = out.last.mahalanobis!;
+        return m * m;
+      }
+
+      // Neutral = resp exactly at its baseline median (z = 0).
+      final resps = [for (final f in base) f.resp!]..sort();
+      final median = (resps[13] + resps[14]) / 2;
+      final neutral = d2(median);
+      final improving = d2(median - 1.5);
+      expect(improving, lessThan(neutral - 1e-6),
+          reason: 'slower breathing must not score as more anomalous');
     });
   });
 }

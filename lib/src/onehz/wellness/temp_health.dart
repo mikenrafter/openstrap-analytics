@@ -21,6 +21,7 @@
 import '../types.dart';
 import '../util.dart';
 import '../foundations/baseline.dart';
+import 'cycle_lengths.dart' show cycleLengthImplausibleGapDays;
 
 // ---------------------------------------------------------------------------
 // 1. Skin-temp z-score illness flag (cycle-aware)
@@ -61,7 +62,8 @@ class TempIllnessDay {
 /// is the canonical producer. Null = missing night. [luteal] OPTIONAL per-night
 /// luteal-phase flag (true => suppress). [baselineDays] trailing robust-baseline
 /// window; [zThresh] flag elevation above this robust z; [persistDays]
-/// consecutive elevated nights required.
+/// consecutive elevated nights required. [maxGapNights] unscored nights in a
+/// row that carry the run instead of breaking it (as in `illnessCusum`).
 ///
 /// DO NOT PASS A Z-SCORE. This function standardises internally against its own
 /// trailing window (`robustBaseline(...).modZ`), so a pre-standardised series
@@ -85,6 +87,7 @@ List<TempIllnessDay> tempIllnessFlag(
   double zThresh = 2.0,
   int persistDays = 2,
   int minBaseline = tempIllnessMinBaseline,
+  int maxGapNights = 2,
 }) {
   final n = nightlyTemp.length;
   final out = <TempIllnessDay>[];
@@ -109,7 +112,8 @@ List<TempIllnessDay> tempIllnessFlag(
           : null;
       out.add(
           TempIllnessDay(dates[i], TempFlag.normal, null, lut, 0.0, need: need));
-      elevatedRun = 0;
+      // An unscored night carries the run; the gap check below decides when
+      // the calendar break is long enough to end it.
       continue;
     }
     final base = robustBaseline(window, minValid: minBaseline);
@@ -117,11 +121,16 @@ List<TempIllnessDay> tempIllnessFlag(
     if (zz == null) {
       // Can't standardize honestly -> stay normal, confidence 0.
       out.add(TempIllnessDay(dates[i], TempFlag.normal, null, lut, 0.0));
-      elevatedRun = 0;
       continue;
     }
-    // "N nights running" means CONSECUTIVE NIGHTS, not consecutive rows.
-    if (day[i] - lastScoredDay > 1) elevatedRun = 0;
+    // "N nights running" means CONSECUTIVE NIGHTS, not consecutive rows — but
+    // a gap of one or two unscored nights is not a break. Skin temp goes
+    // unscored exactly when someone is ill: the strap gets re-seated (the
+    // night never settles), sleep goes undetected, or a warm room fails the
+    // ambient check. Resetting on every such night meant three fever nights in
+    // four, or any alternate-night pattern, could never reach [persistDays].
+    // A short gap neither advances nor resets the run; a long one ends it.
+    if (day[i] - lastScoredDay > 1 + maxGapNights) elevatedRun = 0;
     lastScoredDay = day[i];
     final elevated = zz >= zThresh;
     if (elevated) {
@@ -256,4 +265,63 @@ Metric<List<OvulationEvent>> menstrualCoverline(
     note: 'Retrospective ovulation CONFIRMATION only (3-over-6 coverline on '
         'RELATIVE temp ADC). NEVER a forward fertility prediction.',
   );
+}
+
+/// Per-night "is this date in the SECOND HALF of the cycle it belongs to",
+/// parallel to [dates]. All-false when there is nothing to count from.
+///
+/// Each date walks back to its NEAREST PRECEDING logged start — NOT through
+/// `getCycle`, which counts from the LAST start only and therefore produces
+/// nonsense for every historical day. The cycle's length is the gap to the NEXT
+/// logged start; the still-open cycle uses the median of her own completed
+/// gaps (15 to 60 days), and with no completed cycle there is no length to use,
+/// so the open cycle contributes nothing rather than a guess. One completed
+/// cycle is enough to give the open one a length.
+///
+/// A closed cycle longer than the 60 day cap is a missed log and counts for
+/// nothing.
+///
+/// A date more than 1.5 cycles past its start is a lapse in logging, not a
+/// four-week luteal phase — it stops counting.
+List<bool> lutealFlags(List<String> dates, List<String> cycleStartDates) {
+  final out = List<bool>.filled(dates.length, false);
+  // Labels parsed as UTC midnight, as in [_isNextDay]: at local midnight a
+  // span holding the 23 h spring-forward day floors one day short in `inDays`,
+  // which shortens that cycle and moves its midpoint night.
+  DateTime? day(String s) => DateTime.tryParse('${s}T00:00:00Z');
+  final starts = <DateTime>[
+    for (final s in cycleStartDates)
+      if (day(s) != null) day(s)!,
+  ]..sort();
+  if (starts.isEmpty) return out;
+
+  final gaps = <double>[
+    for (var i = 1; i < starts.length; i++)
+      starts[i].difference(starts[i - 1]).inDays.toDouble(),
+  ].where((g) => g >= 15 && g <= 60).toList();
+  final medianGap = median(gaps);
+
+  for (var i = 0; i < dates.length; i++) {
+    final d = day(dates[i]);
+    if (d == null) continue;
+    // Nearest PRECEDING start (inclusive: the start day is cycle day 1).
+    var si = -1;
+    for (var k = 0; k < starts.length; k++) {
+      if (starts[k].isAfter(d)) break;
+      si = k;
+    }
+    if (si < 0) continue; // before she ever logged — nothing to count from
+    final elapsed = d.difference(starts[si]).inDays;
+    // Closed cycle → its own measured length. Open cycle → her median, if she
+    // has one.
+    final len = si + 1 < starts.length
+        ? starts[si + 1].difference(starts[si]).inDays.toDouble()
+        : medianGap;
+    if (len == null || len < 15) continue;
+    // a gap past the cycle cap is a missed log, not a cycle
+    if (len > cycleLengthImplausibleGapDays) continue;
+    if (elapsed > 1.5 * len) continue; // stale log, not a long luteal phase
+    if (elapsed >= len / 2) out[i] = true;
+  }
+  return out;
 }

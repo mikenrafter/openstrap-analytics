@@ -36,11 +36,17 @@
 // Pure Dart, dart:math only.
 
 import 'dart:math' as math;
+import '../../aggregate/aggregator.dart';
 import '../types.dart';
 import '../util.dart';
 import '../clinical/hrv_time.dart';
-import 'cardio_stager.dart' show cardioStager;
+import 'cardio_stager.dart' show cardioStager, minHrCoverage;
+import 'cardio_row_cache.dart';
 import 'accounting.dart' show SleepStage;
+import 'band_offset.dart';
+import 'hypnogram.dart';
+export 'hypnogram.dart';
+import 'hypnogram_aggregator.dart';
 
 /// Which per-session staging engine [AdvancedSleepStager] runs. See the file
 /// header for the 2026-07 comparison behind this choice. Do not switch the
@@ -98,86 +104,6 @@ class RespTs {
   const RespTs(this.ts, this.raw);
 }
 
-/// A scored stage span. [stage] ∈ {'wake','light','deep','rem'}.
-class StageSegment {
-  final int start;
-  final int end;
-  final String stage;
-  const StageSegment(this.start, this.end, this.stage);
-  Map<String, dynamic> toJson() => {'start': start, 'end': end, 'stage': stage};
-}
-
-/// One detected sleep session + its hypnogram.
-class SleepSession {
-  final int start;
-  final int end;
-  final double efficiency; // [0,1]
-  final List<StageSegment> stages;
-  final int? restingHr; // lowest 5-min rolling-mean HR (bpm)
-  final double? avgHrv; // mean RMSSD over 5-min windows (ms)
-  const SleepSession({
-    required this.start,
-    required this.end,
-    required this.efficiency,
-    required this.stages,
-    required this.restingHr,
-    required this.avgHrv,
-  });
-}
-
-/// AASM-style hypnogram metrics over a session.
-class HypnogramMetrics {
-  final int tibS;
-  final int tstS;
-  final int sptS;
-  /// Sleep-onset latency (s). NULL when NOTHING staged as sleep — reporting
-  /// the whole time in bed as "time to fall asleep" alongside TST 0 is a
-  /// fabricated measurement, not an abstention.
-  final int? solS;
-  final double remLatencyS; // NaN if no REM
-  final int wasoS;
-  final double efficiency; // [0,1]
-  final int disturbances;
-  final double deepMin;
-  final double remMin;
-  final double lightMin;
-  final double deepPct;
-  final double remPct;
-  final double lightPct;
-  const HypnogramMetrics({
-    required this.tibS,
-    required this.tstS,
-    required this.sptS,
-    required this.solS,
-    required this.remLatencyS,
-    required this.wasoS,
-    required this.efficiency,
-    required this.disturbances,
-    required this.deepMin,
-    required this.remMin,
-    required this.lightMin,
-    required this.deepPct,
-    required this.remPct,
-    required this.lightPct,
-  });
-  Map<String, dynamic> toJson() => {
-        'tib_s': tibS,
-        'tst_s': tstS,
-        'spt_s': sptS,
-        'sol_s': solS,
-        'rem_latency_s': remLatencyS.isNaN ? null : remLatencyS,
-        'waso_s': wasoS,
-        'efficiency': efficiency,
-        'disturbances': disturbances,
-        'deep_min': deepMin,
-        'rem_min': remMin,
-        'light_min': lightMin,
-        'deep_pct': deepPct,
-        'rem_pct': remPct,
-        'light_pct': lightPct,
-      };
-}
-
 /// Advanced sleep stager — constants + the full V1/V2 algorithm.
 class AdvancedSleepStager {
   // ── Stage-0 constants ───────────────────────────────────────────────────────
@@ -214,7 +140,7 @@ class AdvancedSleepStager {
   // Morning-stillness (#531)
   static const int morningStillnessWindowMin = 180;
   static const double morningReonsetRestingHRMult = 0.90;
-  static const int bandStateAsleep = 2;
+  static const int bandStateAsleep = kBandStateSleep;
   static const double morningReonsetBandAsleepFrac = 0.6;
 
   // Off-wrist (#500)
@@ -314,6 +240,7 @@ class AdvancedSleepStager {
     int tzOffsetSec = 0,
     int Function(int tsSec)? tzOffsetResolver,
     StagingMethod method = StagingMethod.cardio,
+    CardioRowCache? rowCache,
     List<List<int>> wristOff = const [], // each [start,end]
     List<List<int>> bandSleepState = const [], // each [ts,state]
   }) {
@@ -386,7 +313,8 @@ class AdvancedSleepStager {
       }
 
       final stages = switch (method) {
-        StagingMethod.cardio => _stageSessionCardio(p.start, p.end, grav, hrS, rrS),
+        StagingMethod.cardio =>
+          _stageSessionCardio(p.start, p.end, grav, hrS, rrS, rowCache),
         StagingMethod.v2 => _stageSessionV2(p.start, p.end, grav, hrS, rrS),
         StagingMethod.v1 => _stageSession(p.start, p.end, grav, hrS, rrS, respS),
       };
@@ -404,6 +332,12 @@ class AdvancedSleepStager {
       if (!continuesChain) {
         chainFromOvernight = _isOvernightOnset(p.start, tzAt);
         nightTailAccepted = false; // new chain re-arms the one-shot exemption
+      } else if (!chainFromOvernight && _isOvernightOnset(p.start, tzAt)) {
+        // A chain that opened on an evening doze (onset before 20:00) becomes
+        // overnight once the real night continues it. Judging only the first
+        // session would leave the flag false for the whole night and drop the
+        // short re-onset after a pre-dawn arousal at the 60-min floor.
+        chainFromOvernight = true;
       } else if (isNightTail && (p.end - p.start) <= minSleepS) {
         // Consume the one-shot ONLY when a SHORT tail actually relied on the floor
         // exemption; a >60-min continuation passes the floor unaided and must not
@@ -424,9 +358,11 @@ class AdvancedSleepStager {
   /// whether it is sleep — we only label the stages within it. Staging itself
   /// runs through the SAME per-[method] code the auto path uses (see
   /// [StagingMethod]), so the single-source invariant holds (only the WINDOW
-  /// boundary is forced, never the staging math). Seconds with no data inside
-  /// [startSec, endSec) simply stay unstaged (wake) — honest about gaps,
-  /// never fabricated.
+  /// boundary is forced, never the staging math). With [StagingMethod.cardio]
+  /// (the default), seconds with no data inside [startSec, endSec) simply stay
+  /// unstaged ('unobserved') — honest about gaps, never fabricated. The legacy
+  /// v1/v2 methods do not make that guarantee (a no-data window comes back as
+  /// 'light').
   static SleepSession stageWindow(
     int startSec,
     int endSec,
@@ -435,9 +371,11 @@ class AdvancedSleepStager {
     List<RrTs> rr = const [],
     List<RespTs> resp = const [],
     StagingMethod method = StagingMethod.cardio,
+    CardioRowCache? rowCache,
   }) {
     final stages = switch (method) {
-      StagingMethod.cardio => _stageSessionCardio(startSec, endSec, gravity, hr, rr),
+      StagingMethod.cardio =>
+        _stageSessionCardio(startSec, endSec, gravity, hr, rr, rowCache),
       StagingMethod.v2 => _stageSessionV2(startSec, endSec, gravity, hr, rr),
       StagingMethod.v1 => _stageSession(startSec, endSec, gravity, hr, rr, resp),
     };
@@ -552,8 +490,13 @@ class AdvancedSleepStager {
   }
 
   static bool _hrSleepBandAcross(int a, int b, List<HrTs> hr, double? baseline) {
-    if (baseline == null) return false;
-    final seg = [for (final h in hr) if (h.ts > a && h.ts <= b) h.bpm];
+    if (baseline == null || b <= a || b - a > sparseBridgeGapMin * 60) {
+      return false;
+    }
+    // No interior-coverage requirement: segmentSleep only has HR on accel rows,
+    // so a real hole has HR at its two edges and nothing inside. segmentSleep
+    // stamps those seconds 'unobserved'; the 90-min cap above bounds the bridge.
+    final seg = [for (final h in hr) if (h.ts >= a && h.ts <= b) h.bpm];
     if (seg.isEmpty) return false;
     final meanHr = seg.reduce((x, y) => x + y) / seg.length;
     return meanHr <= baseline * hrSleepBandMult;
@@ -628,6 +571,7 @@ class AdvancedSleepStager {
 
   static List<_Period> _mergePeriods(List<_Period> periods, int mergeMinutes) {
     final thresholdS = mergeMinutes * 60;
+    const maxObservedGapS = maxGapMin * 60;
     final pending = [...periods];
     final merged = <_Period>[];
     var i = 0;
@@ -639,10 +583,13 @@ class AdvancedSleepStager {
         i += 1;
         continue;
       }
-      final hasPrev = i > 0 && merged.isNotEmpty;
-      final hasNext = i + 1 < pending.length;
+      // never smooth across a recording gap _buildRuns split on.
+      final hasPrev = merged.isNotEmpty &&
+          current.start - merged.last.end <= maxObservedGapS;
+      final hasNext = i + 1 < pending.length &&
+          pending[i + 1].start - current.end <= maxObservedGapS;
       final bridgesSame =
-          hasPrev && hasNext && pending[i - 1].stage == pending[i + 1].stage;
+          hasPrev && hasNext && merged.last.stage == pending[i + 1].stage;
       if (bridgesSame) {
         final prev = merged.removeLast();
         merged.add(_Period(prev.stage, prev.start, pending[i + 1].end));
@@ -656,6 +603,7 @@ class AdvancedSleepStager {
         merged.add(_Period(prev.stage, prev.start, current.end));
         i += 1;
       } else {
+        merged.add(current);
         i += 1;
       }
     }
@@ -794,7 +742,8 @@ class AdvancedSleepStager {
     if (inBed <= 0) return 0;
     var wake = 0;
     for (final s in stages) {
-      if (s.stage == 'wake') wake += s.end - s.start;
+      // Unstaged seconds are not sleep either; they stay in the denominator.
+      if (s.stage == 'wake' || s.stage == 'unobserved') wake += s.end - s.start;
     }
     final asleep = math.max(0, inBed - wake);
     return math.min(1.0, asleep / inBed);
@@ -804,14 +753,24 @@ class AdvancedSleepStager {
     final seg = _rowsBetween(hr, start, end);
     if (seg.isEmpty) return null;
     const windowS = 300;
-    var t = start;
-    final means = <double>[];
-    while (t < end) {
-      final win = [for (final r in seg) if (r.ts >= t && r.ts < t + windowS) r.bpm];
-      if (win.isNotEmpty) means.add(win.reduce((a, b) => a + b) / win.length);
-      t += windowS;
+    final nw = (end - start + windowS - 1) ~/ windowS;
+    final sum = List<double>.filled(nw, 0);
+    final cnt = List<int>.filled(nw, 0);
+    for (final r in seg) {
+      final i = (r.ts - start) ~/ windowS;
+      if (i < nw) {
+        sum[i] += r.bpm;
+        cnt[i]++;
+      }
     }
-    if (means.isNotEmpty) return means.reduce(math.min).round();
+    double? best;
+    for (var i = 0; i < nw; i++) {
+      if (cnt[i] > 0) {
+        final m = sum[i] / cnt[i];
+        if (best == null || m < best || m.isNaN) best = m;
+      }
+    }
+    if (best != null) return best.round();
     final all = seg.map((r) => r.bpm).reduce((a, b) => a + b) / seg.length;
     return all.round();
   }
@@ -1407,7 +1366,7 @@ class AdvancedSleepStager {
   /// claims to separate sleep from wake. A carry-forward bounded by it can
   /// therefore never manufacture a scorable sleep bout on its own. Seconds past
   /// the bound are UNSTAGED: they are left out of staging entirely and reported
-  /// as wake.
+  /// as unobserved.
   static const int maxAccelCarryForwardSec = 60;
 
   /// DEFAULT staging path — delegates to `cardioStager` (cardio_stager.dart).
@@ -1421,23 +1380,31 @@ class AdvancedSleepStager {
   /// way.
   ///
   /// HONESTY: seconds with no usable accelerometer are NOT staged. The window
-  /// is split at those gaps and each contiguous usable RUN is staged on its own
-  /// (so a dropout cannot pollute the neighbouring run's night baselines
-  /// either); the gap seconds, runs too short to stage, and a window where
-  /// `cardioStager` itself abstains all come back as WAKE — the "stay unstaged"
-  /// contract [stageWindow] documents. They must NEVER come back as 'light',
-  /// which is what a zero-data window used to report for its entire length.
+  /// is split at those gaps into contiguous usable RUNS, which are laid end to
+  /// end (gap seconds dropped, never filled) and staged in ONE `cardioStager`
+  /// call with the run boundaries passed as `runStarts`: the night baselines
+  /// come from every run, while continuity rules never reach across a gap.
+  /// Staging each run on its own judged a short run against itself, so a run
+  /// holding only an awakening set its arousal cut above its own awake HR and
+  /// came out light/deep sleep end to end. The gap seconds, runs too short or
+  /// too HR-sparse to stage, and a window where
+  /// `cardioStager` itself abstains all come back as 'unobserved' — the "stay
+  /// unstaged" contract [stageWindow] documents. They must NEVER come back as
+  /// 'light', which is what a zero-data window used to report for its entire
+  /// length, and not as 'wake' either: an abstained run can still carry HR, so
+  /// `segmentSleep` would see it as observed and publish it as measured WASO.
   static List<StageSegment> _stageSessionCardio(int start, int end,
-      List<GravTs> grav, List<HrTs> hr, List<RrTs> rr) {
+      List<GravTs> grav, List<HrTs> hr, List<RrTs> rr,
+      [CardioRowCache? rowCache]) {
     final span = end - start;
     if (span <= 0) return const <StageSegment>[];
     final epSec = epochS.round();
     final minStageableSec = 3 * epSec;
-    if (span < minStageableSec) return [StageSegment(start, end, 'wake')];
+    if (span < minStageableSec) return [StageSegment(start, end, 'unobserved')];
 
     // Invalid samples are NOT samples: they must not seed `usable`, and they
     // must not become the source of a carry-forward. A second with only an
-    // undecoded vector falls through to the same unstaged→WAKE path as a
+    // undecoded vector falls through to the same unstaged→unobserved path as a
     // second with no row at all (cardioStager itself never reads
     // [AccelSample.valid], so it can only be protected here).
     final gByTs = <int, GravTs>{
@@ -1474,8 +1441,12 @@ class AdvancedSleepStager {
     final rrMs = [for (final r in rSeg) r.rrMs];
     final rrTsMs = [for (final r in rSeg) r.ts * 1000.0];
 
-    // Everything not staged below stays 'wake' — the honest default.
-    final perSec = List<String>.filled(span, 'wake');
+    // Everything not staged below stays 'unobserved' — no stage, no wake.
+    final perSec = List<String>.filled(span, 'unobserved');
+    // Stageable runs. All but the last are trimmed to whole epochs so every run
+    // boundary sits on the epoch grid; cardioStager scores no sub-epoch tail
+    // anyway, and the tail takes the run's last label below.
+    final runs = <({int from, int to, int nEp})>[];
     var i = 0;
     while (i < span) {
       if (!usable[i]) {
@@ -1487,31 +1458,73 @@ class AdvancedSleepStager {
         j++;
       }
       if ((j - i) >= minStageableSec) {
-        final result = cardioStager(
-          hr1hz.sublist(i, j),
-          accel.sublist(i, j),
-          rrMs: rrMs,
-          rrTsMs: rrTsMs,
-        );
-        final nEpoch = result.base.stages.length;
-        for (var e = 0; e < nEpoch; e++) {
-          final label = switch (result.base.stages[e]) {
-            SleepStage.wake => 'wake',
-            SleepStage.rem => 'rem',
-            SleepStage.nrem => (e < result.deepFlag.length && result.deepFlag[e])
-                ? 'deep'
-                : 'light',
-          };
+        final nEp = (j - i) ~/ epSec;
+        // cardioStager's HR-coverage abstention, applied per run as it was
+        // when each run was staged alone: pooled with well-covered runs, a run
+        // with no HR would pass the window-wide gate and fall through to NREM.
+        var withHr = 0;
+        for (var e = 0; e < nEp; e++) {
           final lo = i + e * epSec;
-          // The last epoch absorbs the run's sub-epoch remainder, exactly as
-          // [_buildSegments] extends the final segment to the window end.
-          final hi = e == nEpoch - 1 ? j : math.min(j, lo + epSec);
-          for (var k = lo; k < hi; k++) {
-            perSec[k] = label;
+          for (var k = lo; k < lo + epSec; k++) {
+            if (hr1hz[k] > 0) {
+              withHr++;
+              break;
+            }
           }
+        }
+        if (withHr >= minHrCoverage * nEp) {
+          runs.add((from: i, to: j, nEp: nEp));
         }
       }
       i = j;
+    }
+
+    if (runs.isNotEmpty) {
+      final hrCat = <double>[];
+      final accelCat = <AccelSample>[];
+      final runStarts = <int>[];
+      for (var ri = 0; ri < runs.length; ri++) {
+        final r = runs[ri];
+        runStarts.add(hrCat.length);
+        // The last run keeps its tail (no boundary follows it), so a window
+        // with a single run is staged exactly as before.
+        final stop = ri == runs.length - 1 ? r.to : r.from + r.nEp * epSec;
+        hrCat.addAll(hr1hz.sublist(r.from, stop));
+        accelCat.addAll(accel.sublist(r.from, stop));
+      }
+      final result = cardioStager(
+        hrCat,
+        accelCat,
+        rrMs: rrMs,
+        rrTsMs: rrTsMs,
+        runStarts: runStarts,
+        rowCache: rowCache,
+      );
+      final stages = result.base.stages;
+      // Empty = cardioStager abstained: everything stays 'unobserved'.
+      if (stages.isNotEmpty) {
+        var g = 0; // epoch index into the concatenated result
+        for (final r in runs) {
+          for (var e = 0; e < r.nEp; e++, g++) {
+            if (g >= stages.length) break;
+            final label = switch (stages[g]) {
+              SleepStage.wake => 'wake',
+              SleepStage.rem => 'rem',
+              SleepStage.nrem =>
+                (g < result.deepFlag.length && result.deepFlag[g])
+                    ? 'deep'
+                    : 'light',
+            };
+            final lo = r.from + e * epSec;
+            // The last epoch absorbs the run's sub-epoch remainder, exactly as
+            // [_buildSegments] extends the final segment to the window end.
+            final hi = e == r.nEp - 1 ? r.to : lo + epSec;
+            for (var k = lo; k < hi; k++) {
+              perSec[k] = label;
+            }
+          }
+        }
+      }
     }
 
     // Coalesce the per-second labels into contiguous [StageSegment]s tiling
@@ -1939,59 +1952,7 @@ class AdvancedSleepStager {
 
   static HypnogramMetrics hypnogramMetrics(SleepSession session) {
     final segs = [...session.stages]..sort((a, b) => a.start.compareTo(b.start));
-    final tib = math.max(0, session.end - session.start);
-    final sleepSegs = segs
-        .where((s) => s.stage == 'light' || s.stage == 'deep' || s.stage == 'rem')
-        .toList();
-    var tst = 0, deepS = 0, remS = 0, lightS = 0;
-    for (final s in sleepSegs) {
-      final d = s.end - s.start;
-      tst += d;
-      if (s.stage == 'deep') deepS += d;
-      if (s.stage == 'rem') remS += d;
-      if (s.stage == 'light') lightS += d;
-    }
-    int onset, sptEnd;
-    int? sol;
-    if (sleepSegs.isNotEmpty) {
-      onset = sleepSegs.first.start;
-      sptEnd = sleepSegs.last.end;
-      sol = math.max(0, onset - session.start);
-    } else {
-      onset = session.end;
-      sptEnd = session.end;
-      sol = null; // never observed sleep — no latency to report
-    }
-    final remSegs = sleepSegs.where((s) => s.stage == 'rem').toList();
-    final remLatency =
-        remSegs.isNotEmpty ? (remSegs.first.start - onset).toDouble() : double.nan;
-    var waso = 0, disturbances = 0;
-    for (final s in segs.where((s) => s.stage == 'wake')) {
-      final w0 = math.max(s.start, onset);
-      final w1 = math.min(s.end, sptEnd);
-      if (w1 > w0) {
-        waso += w1 - w0;
-        disturbances++;
-      }
-    }
-    final se = tib > 0 ? tst / tib : 0.0;
-    double pct(int x) => tst > 0 ? x / tst * 100 : 0;
-    return HypnogramMetrics(
-      tibS: tib,
-      tstS: tst,
-      sptS: math.max(0, sptEnd - onset),
-      solS: sol,
-      remLatencyS: remLatency,
-      wasoS: waso,
-      efficiency: math.min(1.0, se),
-      disturbances: disturbances,
-      deepMin: deepS / 60,
-      remMin: remS / 60,
-      lightMin: lightS / 60,
-      deepPct: pct(deepS),
-      remPct: pct(remS),
-      lightPct: pct(lightS),
-    );
+    return HypnogramAggregator(session.start, session.end).runList(segs);
   }
 
   // ── shared math (population std, percentile) ──────────────────────────────

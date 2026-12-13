@@ -29,7 +29,8 @@ export 'src/onehz/clinical/hrv_freq.dart';
 export 'src/onehz/clinical/prsa.dart';
 export 'src/onehz/clinical/nocturnal.dart';
 export 'src/onehz/clinical/illness_cusum.dart';
-export 'src/onehz/clinical/readiness_lnrmssd.dart';
+export 'src/onehz/clinical/readiness_lnrmssd.dart'
+    hide readinessLnRmssdFromSuffix;
 export 'src/onehz/clinical/cosinor.dart';
 export 'src/onehz/clinical/load_trimp.dart';
 export 'src/onehz/clinical/stress_si.dart';
@@ -39,6 +40,7 @@ export 'src/onehz/clinical/irregular_diagnostics.dart'
     hide diagnosticArtifactFraction;
 export 'src/onehz/clinical/cardiac_coherence.dart';
 export 'src/onehz/clinical/vo2max.dart';
+export 'src/onehz/clinical/vo2max_standing.dart';
 
 // Metric families (each a self-contained barrel over the foundations + clinical).
 export 'src/onehz/sleep/sleep.dart';
@@ -49,3 +51,6 @@ export 'src/onehz/wellness/wellness.dart';
 export 'src/onehz/human/human.dart';
 
 export 'src/onehz/incremental.dart';
+
+// Calculation-group registry (design 06): the groups this package declares.
+export 'src/onehz/registry/group_registry.dart';

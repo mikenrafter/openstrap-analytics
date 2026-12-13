@@ -48,7 +48,7 @@ const int multivariateAnomalyMinBaseline = 10;
 class AnomalyDay {
   final String date;
   final double?
-      mahalanobis; // robust Mahalanobis distance (null if no baseline)
+      mahalanobis; // robust one-sided (illness-direction) Mahalanobis distance; null if no baseline
   final bool flagged; // distance crossed gate AND persistence satisfied
   final bool candidate; // distance crossed gate THIS night (pre-persistence)
   final List<Driver> drivers; // per-feature signed contribution
@@ -88,7 +88,9 @@ const _featQuantum = [1.0, 0.0, 1.0, 0.0];
 /// trailing window for the covariance cloud; [minBaseline] min valid nights
 /// before any distance is computed; [chiSqGate] threshold on Mahalanobis²
 /// (see below — no fixed default); [persistDays] consecutive candidate nights
-/// required to flag; [ridge] covariance regularizer fraction.
+/// required to flag; [ridge] covariance regularizer fraction. The run carries
+/// across up to [maxGapNights] unscored nights (illness is when sleep goes
+/// unscored), like illnessCusum.
 ///
 /// [chiSqGate] OPTIONAL fixed Mahalanobis² threshold. When null (default) the
 /// gate is DIMENSION- AND SAMPLE-AWARE: χ²_{0.999, dof} for the number of
@@ -105,6 +107,7 @@ List<AnomalyDay> multivariateAnomaly(
   double? chiSqGate,
   int persistDays = 2,
   double ridge = 0.1,
+  int maxGapNights = 2,
 }) {
   final n = feats.length;
   final out = <AnomalyDay>[];
@@ -117,17 +120,16 @@ List<AnomalyDay> multivariateAnomaly(
     final cur = _orient(feats[i]);
     // Build per-feature baseline columns (valid only) from the trailing window.
     final cols = List.generate(4, (_) => <double>[]);
-    // Aligned rows (all 4 features present) for covariance off-diagonals.
-    final rows = <List<double>>[];
+    // Oriented baseline rows, filtered to tonight's kept features below for
+    // the covariance off-diagonals.
+    final baseRows = <List<double?>>[];
     for (var j = i - 1; j >= 0; j--) {
       if (day[i] - day[j] > baselineDays) break;
       final o = _orient(feats[j]);
       for (var f = 0; f < 4; f++) {
         if (o[f] != null) cols[f].add(o[f]!);
       }
-      if (o.every((v) => v != null)) {
-        rows.add([for (final v in o) v!]);
-      }
+      baseRows.add(o);
     }
     // Which features are available BOTH tonight and with enough baseline?
     final idx = <int>[];
@@ -148,7 +150,6 @@ List<AnomalyDay> multivariateAnomaly(
         need = needBaselineNote(have: bestHave, need: minBaseline);
       }
       out.add(AnomalyDay(dates[i], null, false, false, const [], need: need));
-      run = 0;
       continue;
     }
     // Robust center (median) + scale (MAD, ordinary SD as the coarser fallback)
@@ -188,7 +189,6 @@ List<AnomalyDay> multivariateAnomaly(
     if (keep.length < 2) {
       out.add(AnomalyDay(dates[i], null, false, false, const [],
           need: 'degenerate_baseline:no_dispersion'));
-      run = 0;
       continue;
     }
     // Standardized current vector.
@@ -198,20 +198,47 @@ List<AnomalyDay> multivariateAnomaly(
     ];
 
     // Robust correlation matrix from aligned rows (standardized), regularized.
+    // A row is aligned when every KEPT feature is present; requiring all four
+    // let one sparse column (temp, resp) force the identity, so a single
+    // autonomic shift (RHR up + HRV down) was counted twice.
+    final rows = [
+      for (final o in baseRows)
+        if (keep.every((f) => o[f] != null)) [for (final v in o) v ?? 0.0]
+    ];
     final cov = _robustCorr(rows, keep, center, scale, ridge);
     final inv = _invert(cov);
-    double d2;
-    if (inv == null) {
-      // Fall back to identity (uncorrelated) — sum of squared z.
-      d2 = zc.fold(0.0, (s, v) => s + v * v);
-    } else {
-      d2 = 0.0;
-      for (var a = 0; a < zc.length; a++) {
-        for (var b = 0; b < zc.length; b++) {
-          d2 += zc[a] * inv[a][b] * zc[b];
+    // ONE-SIDED: d² is a quadratic form, so it is blind to the sign of zc, and
+    // a run of unusually GOOD nights (RHR well down, HRV well up — recovery
+    // after illness or a deload, measured against a baseline that still holds
+    // the bad stretch) cleared the gate exactly like a deterioration and
+    // surfaced as an illness-family "unusual physiology" flag. Only deviations
+    // in the oriented illness direction count toward the distance. Drivers
+    // below keep the signed zc.
+    //
+    // Clamping alone does NOT only lower d²: when a baseline pair comes out
+    // anti-correlated (Pearson on 10-28 rows often does for temp/resp or
+    // temp/RHR), inv[a][b] > 0, and zeroing the negative member removes a
+    // negative cross term, so d² RISES — temp +5 with resp -3 crossed a gate
+    // the two-sided distance stayed under. The [_madInflationTable] was
+    // measured on the two-sided statistic, so the one-sided distance is taken
+    // as min(clamped, two-sided): it keeps the one-sided behaviour and stays
+    // bounded by the statistic the gate is calibrated for.
+    final zb = [for (final v in zc) v > 0 ? v : 0.0];
+    double quad(List<double> z) {
+      if (inv == null) {
+        // Fall back to identity (uncorrelated) — sum of squared z.
+        return z.fold(0.0, (s, v) => s + v * v);
+      }
+      var q = 0.0;
+      for (var a = 0; a < z.length; a++) {
+        for (var b = 0; b < z.length; b++) {
+          q += z[a] * inv[a][b] * z[b];
         }
       }
+      return q;
     }
+
+    var d2 = math.min(quad(zb), quad(zc));
     if (d2 < 0) d2 = 0; // numerical guard
     final dist = math.sqrt(d2);
 
@@ -225,7 +252,7 @@ List<AnomalyDay> multivariateAnomaly(
         .sort((x, y) => y.contribution.abs().compareTo(x.contribution.abs()));
 
     // "N nights running" means CONSECUTIVE NIGHTS, not consecutive rows.
-    if (day[i] - lastScoredDay > 1) run = 0;
+    if (day[i] - lastScoredDay > 1 + maxGapNights) run = 0;
     lastScoredDay = day[i];
 
     // Smallest surviving per-feature baseline drives the gate: the noisiest

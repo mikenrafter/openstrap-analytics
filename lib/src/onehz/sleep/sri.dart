@@ -16,8 +16,12 @@
 // fixed number of epochs per day (e.g. 1440 one-minute epochs, or 86400 one-
 // second epochs). The vector spans ≥2 days.
 
+import 'dart:typed_data';
+
+import '../../aggregate/aggregator.dart';
 import '../types.dart';
 import '../util.dart';
+import 'sri_aggregator.dart';
 
 /// One adjacent-day comparison, broken out of the total.
 ///
@@ -80,7 +84,66 @@ class SriResult {
 /// and without the floor a half-unobserved weekend tops the "worst pair" list
 /// for having no data. The floor does NOT change the published [SriResult.sri]:
 /// every accepted epoch still counts toward the total, thin pair or not.
+///
+/// The floor DOES gate whether a total is published at all: with no pair
+/// clearing it, the record is abstained on rather than scored. Without that, a
+/// handful of minutes shared between two nights (a rotating shift whose sleeps
+/// barely overlap in clock time) publishes ±100, and since the only valid
+/// epochs are the asleep ones, almost always +100 "perfectly regular".
+/// Confidence is sized from the qualifying pairs for the same reason — the
+/// length of the grid says nothing about how much of it was observed.
 Metric<SriResult> phillipsSri(
+  List<bool> sleepWake,
+  int epochsPerDay, {
+  List<bool>? valid,
+  int? minPairCases,
+}) {
+  const inputs = ['sleep_wake_epochs'];
+  final n = sleepWake.length;
+  if (epochsPerDay <= 0 || n < 2 * epochsPerDay) {
+    return const Metric<SriResult>.absent(
+      tier: Tier.high,
+      inputs_used: inputs,
+      note: 'need ≥2 full days of clock-aligned sleep/wake epochs for SRI',
+    );
+  }
+  final days = n ~/ epochsPerDay;
+  if (days < 2) {
+    return const Metric<SriResult>.absent(
+      tier: Tier.high,
+      inputs_used: inputs,
+      note: 'need ≥2 full days for SRI',
+    );
+  }
+
+  final completeDaySpan = days * epochsPerDay;
+  // The former direct loop reads a short mask only while its entries are true.
+  // Preserve that historical short-circuit behaviour, including its RangeError.
+  if (valid != null && valid.length < completeDaySpan) {
+    return _legacyPhillipsSri(
+      sleepWake,
+      epochsPerDay,
+      valid: valid,
+      minPairCases: minPairCases,
+    );
+  }
+
+  return sriAggregator(epochsPerDay, minPairCases: minPairCases).run(Epochs(
+    Uint8List.fromList([
+      for (var i = 0; i < completeDaySpan; i++)
+        sleepWake[i] ? 1 : 0,
+    ]),
+    valid: valid == null
+        ? null
+        : Uint8List.fromList([
+            for (var i = 0; i < completeDaySpan; i++)
+              valid[i] ? 1 : 0,
+          ]),
+  ));
+}
+
+/// The direct-loop implementation retained for malformed, short validity masks.
+Metric<SriResult> _legacyPhillipsSri(
   List<bool> sleepWake,
   int epochsPerDay, {
   List<bool>? valid,
@@ -121,8 +184,6 @@ Metric<SriResult> phillipsSri(
     }
     agreement += pairAgreement;
     cases += pairCases;
-    // `> 0` is not redundant with the floor: a caller may pass
-    // `minPairCases: 0`, and a zero-case pair would make SriPair.sri NaN.
     if (pairCases > 0 && pairCases >= pairFloor) {
       pairs.add(SriPair(d, pairAgreement, pairCases));
     }
@@ -135,10 +196,19 @@ Metric<SriResult> phillipsSri(
     );
   }
 
+  if (pairs.isEmpty) {
+    return Metric<SriResult>.absent(
+      tier: Tier.high,
+      inputs_used: inputs,
+      note: 'no adjacent-day pair has ≥$pairFloor epochs observed on both '
+          'days (have=$cases epochs in total)',
+    );
+  }
+
   final sri = 200.0 * agreement / cases - 100.0;
-  // Confidence: scales with the number of day-comparisons (more days, more
-  // stable). Saturates around a typical 7-day record.
-  final conf = ((days - 1) / 7.0).clamp(0.3, 0.95);
+  // Confidence: scales with the number of adequately-observed day-comparisons
+  // (more of them, more stable). Saturates around a typical 7-day record.
+  final conf = (pairs.length / 7.0).clamp(0.3, 0.95);
   return Metric<SriResult>(
     value: SriResult(sri, days, cases, pairs),
     confidence: conf,

@@ -5,6 +5,7 @@
 // degenerate variance), they return null rather than a fabricated value.
 
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 /// Mean, or null if empty.
 double? mean(List<double> xs) {
@@ -63,6 +64,109 @@ double? percentile(List<double> values, double p) =>
 
 /// Median (linear-interpolated), or null if empty.
 double? median(List<double> xs) => percentile(xs, 50);
+
+/// Linear-interpolated median of every clipped, centred [halfWin] window.
+///
+/// `out[j]` is exactly
+/// `median(xs.sublist(max(0, j - halfWin), min(xs.length - 1, j + halfWin) + 1))`.
+/// In particular, ordering is [double.compareTo] ordering (including NaN last),
+/// and an even-sized window uses [percentileSorted]'s interpolation. The input
+/// is not changed.
+///
+/// One sorted window is grown, then updated by binary insertion/removal; it
+/// therefore avoids a fresh window allocation and sort at every position.
+// Hyndman, R. J., Fan, Y. (1996). Sample quantiles in statistical packages.
+// The American Statistician 50(4):361-365.
+// percentileSorted implements type 7: zero-based rank = (n - 1) * p / 100.
+// These clipped-window medians use that same adjacent-rank interpolation.
+// Exact reformulation of clipped-window medians: insertion/removal preserves
+// List.sort total order; percentileSorted retains the same ranks and
+// interpolation.
+List<double> slidingMedians(List<double> xs, int halfWin) {
+  if (xs.isEmpty) return <double>[];
+  if (halfWin < 0) {
+    throw ArgumentError.value(halfWin, 'halfWin', 'must be non-negative');
+  }
+
+  final n = xs.length;
+  var lo = 0;
+  var hi = math.min(n, halfWin + 1); // exclusive
+  final sorted = <double>[];
+  for (var i = lo; i < hi; i++) {
+    _insertSorted(sorted, xs[i]);
+  }
+  final out = List<double>.filled(n, 0);
+  for (var j = 0; j < n; j++) {
+    out[j] = percentileSorted(sorted, 50)!;
+    if (j + 1 == n) break;
+
+    final nextLo = math.max(0, j + 1 - halfWin);
+    final nextHi = math.min(n, j + 1 + halfWin + 1); // exclusive
+    while (lo < nextLo) {
+      _removeSorted(sorted, xs[lo]);
+      lo++;
+    }
+    while (hi < nextHi) {
+      _insertSorted(sorted, xs[hi]);
+      hi++;
+    }
+  }
+  return out;
+}
+
+/// [slidingMedians] over a centered window of [win] samples that skips
+/// NaN / infinite / <=0 samples; 0 where the window holds none.
+List<double> slidingMediansValidOnly(List<double> xs, int win) {
+  final n = xs.length;
+  final out = List<double>.filled(n, 0);
+  final half = win ~/ 2;
+  final sorted = <double>[];
+  bool ok(double x) => x.isFinite && x > 0;
+  var lo = 0, hi = 0;
+  for (var i = 0; i < n; i++) {
+    final nlo = (i - half).clamp(0, n), nhi = (i + half + 1).clamp(0, n);
+    while (lo < nlo) {
+      if (ok(xs[lo])) _removeSorted(sorted, xs[lo]);
+      lo++;
+    }
+    while (hi < nhi) {
+      if (ok(xs[hi])) _insertSorted(sorted, xs[hi]);
+      hi++;
+    }
+    out[i] = sorted.isEmpty ? 0 : (percentileSorted(sorted, 50) ?? 0);
+  }
+  return out;
+}
+
+void _insertSorted(List<double> sorted, double value) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = lo + (hi - lo) ~/ 2;
+    if (sorted[mid].compareTo(value) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  sorted.insert(lo, value);
+}
+
+void _removeSorted(List<double> sorted, double value) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = lo + (hi - lo) ~/ 2;
+    if (sorted[mid].compareTo(value) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  // [value] is known to be in the active window. A compare-equal duplicate is
+  // interchangeable for percentile arithmetic, including NaN and signed zero.
+  sorted.removeAt(lo);
+}
 
 /// Median absolute deviation, scaled to be a consistent estimator of σ for
 /// normal data (× 1.4826). Returns null if empty. NOTE: on quantized data the
@@ -336,7 +440,10 @@ LombScargle? lombScargle(List<double> t, List<double> y, List<double> freqsHz) {
   final n = t.length;
   if (n < 4 || y.length != n || freqsHz.isEmpty) return null;
   final my = mean(y)!;
-  final yc = [for (final v in y) v - my];
+  final yc = Float64List(n);
+  for (var i = 0; i < n; i++) {
+    yc[i] = y[i] - my;
+  }
   var variance = 0.0;
   for (final v in yc) {
     variance += v * v;
@@ -355,33 +462,99 @@ LombScargle? lombScargle(List<double> t, List<double> y, List<double> freqsHz) {
   // One-sided periodogram → density: 2·Δt, with Δt the MEAN sample interval.
   final psdScale = 2.0 * span / (n - 1);
 
+  // Single pass per frequency, two trig-free identities (Press, Teukolsky,
+  // Vetterling & Flannery, Numerical Recipes 3rd ed. 2007, §13.8 `period`).
+  // With c = cos ωt', s = sin ωt' (t' = t − t0):
+  //   Σ sin 2ωt' = Σ 2sc,  Σ cos 2ωt' = Σ (c² − s²)        → τ as before
+  //   Σ y cos ω(t'−τ) = cosωτ·Σyc + sinωτ·Σys   (angle subtraction)
+  //   Σ cos² ω(t'−τ) = ½(n + cos2ωτ·Σc2 + sin2ωτ·Σs2), Σ sin² = n − that.
+  // On a uniform grid (c, s) advance by a per-point rotation, re-seeded from
+  // exact trig every [reseed] steps so recurrence drift stays at rounding.
+  final m = freqsHz.length;
+  final dts = Float64List(n);
+  for (var i = 0; i < n; i++) {
+    dts[i] = t[i] - t0;
+  }
+  final step = m > 1 ? freqsHz[1] - freqsHz[0] : 0.0;
+  const reseed = 32;
+  // Uniform means the recurrence lands on every LABELLED frequency: between
+  // re-seeds it evaluates f[a] + j·step, so each bin's distance from that,
+  // times the span, bounds its phase error — held to 1e-9 rad, inside the
+  // repo's 1e-8 relative comparison tolerance. A per-step tolerance alone let
+  // 31 small errors add up (~1.7e-6 rad over a 30,000 s night). Negated `<=`
+  // and the isFinite test send NaN or ±∞ anywhere in the grid to exact trig,
+  // where it costs its own bin and nothing else.
+  var uniform = m > 1 && step.isFinite;
+  for (var k = 1; k < m && uniform; k++) {
+    final a = k - k % reseed;
+    final drift = (freqsHz[k] - (freqsHz[a] + (k - a) * step)).abs();
+    if (!freqsHz[k].isFinite || !(2 * math.pi * drift * span <= 1e-9)) {
+      uniform = false;
+    }
+  }
+  // A basis denominator this small is computed directly instead of from the
+  // closed form, whose rounding (~n·ε) would be a visible share of it.
+  final directBelow = 1e-7 * n;
+  // Directly summed, a basis whose RMS is under 1e-9 is every point sitting
+  // on a node (even sampling at Nyquist): rounding, not a component.
+  final nodeBelow = 1e-18 * n;
+  final c = Float64List(n), s = Float64List(n);
+  // The per-point rotation only exists on a uniform grid.
+  final dw = 2 * math.pi * step;
+  final cd = Float64List(uniform ? n : 0), sd = Float64List(uniform ? n : 0);
+  if (uniform) {
+    for (var i = 0; i < n; i++) {
+      cd[i] = math.cos(dw * dts[i]);
+      sd[i] = math.sin(dw * dts[i]);
+    }
+  }
   final out = <LsPoint>[];
-  for (final fHz in freqsHz) {
+  for (var k = 0; k < m; k++) {
+    final fHz = freqsHz[k];
     final w = 2 * math.pi * fHz; // angular frequency (rad / time-unit)
+    if (!uniform || k % reseed == 0) {
+      for (var i = 0; i < n; i++) { c[i] = math.cos(w * dts[i]); s[i] = math.sin(w * dts[i]); }
+    } else {
+      for (var i = 0; i < n; i++) {
+        final ci = c[i], si = s[i];
+        c[i] = ci * cd[i] - si * sd[i];
+        s[i] = si * cd[i] + ci * sd[i];
+      }
+    }
     if (w == 0) {
       out.add(const LsPoint(0, 0));
       continue;
     }
-    // τ: phase reference for time-shift invariance.
-    var sin2 = 0.0, cos2 = 0.0;
-    for (final ti in t) {
-      sin2 += math.sin(2 * w * (ti - t0));
-      cos2 += math.cos(2 * w * (ti - t0));
-    }
-    final tau = math.atan2(sin2, cos2) / (2 * w);
-
-    var cNum = 0.0, cDen = 0.0, sNum = 0.0, sDen = 0.0;
+    var s2 = 0.0, c2 = 0.0, yc1 = 0.0, ys1 = 0.0;
     for (var i = 0; i < n; i++) {
-      final arg = w * ((t[i] - t0) - tau);
-      final c = math.cos(arg);
-      final s = math.sin(arg);
-      cNum += yc[i] * c;
-      cDen += c * c;
-      sNum += yc[i] * s;
-      sDen += s * s;
+      final ci = c[i], si = s[i];
+      s2 += 2 * si * ci;
+      c2 += ci * ci - si * si;
+      yc1 += yc[i] * ci;
+      ys1 += yc[i] * si;
     }
-    final term1 = cDen == 0 ? 0.0 : (cNum * cNum) / cDen;
-    final term2 = sDen == 0 ? 0.0 : (sNum * sNum) / sDen;
+    final twoWTau = math.atan2(s2, c2);
+    final cT = math.cos(twoWTau / 2), sT = math.sin(twoWTau / 2);
+    final c2T = math.cos(twoWTau), s2T = math.sin(twoWTau);
+    var cDen = 0.5 * (n + c2T * c2 + s2T * s2);
+    var sDen = n - cDen;
+    var cNum = cT * yc1 + sT * ys1;
+    var sNum = cT * ys1 - sT * yc1;
+    if (cDen <= directBelow || sDen <= directBelow) {
+      // Rare (a near-degenerate basis): one more pass, the two-pass form's
+      // sums at the same τ. A small but real direction (ω·span ≪ 1) keeps its
+      // power; a node-only one reads as empty below.
+      cDen = sDen = cNum = sNum = 0;
+      for (var i = 0; i < n; i++) {
+        final ca = c[i] * cT + s[i] * sT, sa = s[i] * cT - c[i] * sT;
+        cDen += ca * ca;
+        sDen += sa * sa;
+        cNum += yc[i] * ca;
+        sNum += yc[i] * sa;
+      }
+    }
+    final term1 = cDen <= nodeBelow ? 0.0 : (cNum * cNum) / cDen;
+    final term2 = sDen <= nodeBelow ? 0.0 : (sNum * sNum) / sDen;
     out.add(LsPoint(fHz, 0.5 * (term1 + term2) * psdScale));
   }
   return LombScargle(out);
@@ -394,9 +567,6 @@ List<double> freqGrid(double loHz, double hiHz, int n) {
   final step = (hiHz - loHz) / (n - 1);
   return List<double>.generate(n, (i) => loHz + step * i);
 }
-
-/// Natural log guard: ln of a positive value, else null.
-double? safeLn(double x) => x > 0 ? math.log(x) : null;
 
 /// Calendar-day index (days since epoch) for each `yyyy-MM-dd` label.
 ///
@@ -508,4 +678,15 @@ List<double?> benjaminiHochberg(List<double?> ps) {
     out[idx[k]] = running;
   }
   return out;
+}
+
+/// Whether supplied beat times move backward. Equal times remain allowed:
+/// band timestamps can be quantized to whole seconds.
+bool hasRegressingBeatTimes(List<double> times) {
+  for (var i = 1; i < times.length; i++) {
+    // Non-finite timestamps have their own refusal note at the call site.
+    if (times[i].isFinite && times[i - 1].isFinite &&
+        times[i] < times[i - 1]) return true;
+  }
+  return false;
 }

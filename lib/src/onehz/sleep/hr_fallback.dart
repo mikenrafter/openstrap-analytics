@@ -16,6 +16,8 @@
 // "is this right?" prompt — never as a confirmed auto detection.
 
 import '../util.dart';
+import 'advanced_stager.dart' show AdvancedSleepStager;
+import 'segment.dart' show kUnfinishedNightEdgeSec;
 
 /// A proposed in-bed window (epoch seconds). Returned by [hrLedSleepWindow].
 class HrLedWindow {
@@ -39,6 +41,17 @@ class HrLedWindow {
 ///
 /// Returns the longest qualifying low-HR run (≥ [minDurationSec], brief
 /// arousals < [bridgeGapSec] bridged), or null when no convincing dip exists.
+///
+/// [recordContinues]: the caller cut this slice out of a longer record (a
+/// calendar day ending at local midnight). A dip still going at the last sample
+/// has no knowable end, so it is never proposed — the same deferral
+/// `segmentSleep(recordContinues: true)` applies, and for the same reason: a
+/// fallback run over the slice the detector just deferred would otherwise
+/// propose exactly that cut-off stretch as a finished night. Runs chained to
+/// that dip are deferred with it on the same rule segmentSleep uses: under
+/// 60 min apart always, up to 90 min only when the chain is overnight (some run
+/// in it starts outside the daytime band, read in local time via
+/// [tzOffsetResolver], default the machine's offset at that instant).
 HrLedWindow? hrLedSleepWindow(
   List<double> hr1hz,
   List<int> tsSec, {
@@ -47,6 +60,8 @@ HrLedWindow? hrLedSleepWindow(
   int bridgeGapSec = 30 * 60,
   double smoothSec = 300,
   int maxSampleGapSec = 5 * 60,
+  bool recordContinues = false,
+  int Function(int tsSec)? tzOffsetResolver,
 }) {
   final n = hr1hz.length < tsSec.length ? hr1hz.length : tsSec.length;
   if (n < minDurationSec ~/ 2) return null;
@@ -79,7 +94,7 @@ HrLedWindow? hrLedSleepWindow(
   bool low(int i) => smooth[i] > 0 && smooth[i] < threshold!;
 
   // 4. Longest low run, bridging brief arousals (gap-aware via real timestamps).
-  var bestStart = -1, bestEnd = -1, bestDur = 0;
+  final runs = <({int start, int end, int dur})>[];
   var i = 0;
   while (i < n) {
     if (!low(i)) {
@@ -87,13 +102,17 @@ HrLedWindow? hrLedSleepWindow(
       continue;
     }
     var j = i;
+    var hole = false;
     while (j < n) {
       // A HOLE IN THE RECORD ends the run. Two "low" samples three hours apart
       // are two observations, not a three-hour low-HR stretch — and the run's
       // duration below is WALL CLOCK, so without this the proposed window (the
       // one the user is shown and asked to confirm) was inflated by hours of
       // data we never had.
-      if (j > i && tsSec[j] - tsSec[j - 1] > maxSampleGapSec) break;
+      if (j > i && tsSec[j] - tsSec[j - 1] > maxSampleGapSec) {
+        hole = true;
+        break;
+      }
       if (low(j)) {
         j++;
         continue;
@@ -106,19 +125,77 @@ HrLedWindow? hrLedSleepWindow(
           (k == 0 || tsSec[k] - tsSec[k - 1] <= maxSampleGapSec)) {
         k++;
       }
-      if (k < n && low(k) && (tsSec[k] - tsSec[j]) < bridgeGapSec) {
+      // A look-ahead that stopped on a hole bridged nothing: taking k there
+      // would end the run on the awake stretch just before the hole.
+      if (k < n &&
+          low(k) &&
+          (tsSec[k] - tsSec[j]) < bridgeGapSec &&
+          tsSec[k] - tsSec[k - 1] <= maxSampleGapSec) {
         j = k;
       } else {
         break;
       }
     }
     final dur = tsSec[(j - 1).clamp(0, n - 1)] - tsSec[i];
-    if (dur > bestDur) {
-      bestDur = dur;
-      bestStart = i;
-      bestEnd = j;
+    runs.add((start: i, end: j, dur: dur));
+    // After a hole j is the first sample of the next stretch, still a candidate
+    // run start; every other break stops on a non-low j.
+    i = hole ? j : j + 1;
+  }
+
+  // 5. Defer a dip still going at the cut, and every dip chained to it the
+  //    way segmentSleep chains a night (a long arousal splits tonight in two;
+  //    only the trailing half touches the cut). A finished daytime sleep that
+  //    ended 60-90 min before it is not part of that night and stays eligible.
+  final deferred = List<bool>.filled(runs.length, false);
+  if (recordContinues && runs.isNotEmpty) {
+    final int Function(int tsSec) tzAt = tzOffsetResolver ??
+        (int t) => DateTime.fromMillisecondsSinceEpoch(t * 1000, isUtc: false)
+            .timeZoneOffset
+            .inSeconds;
+    bool overnightOnset(int start) {
+      final local = start + tzAt(start);
+      final hour = (((local % 86400) + 86400) % 86400) ~/ 3600;
+      return hour < AdvancedSleepStager.daytimeBandStartHour ||
+          hour >= AdvancedSleepStager.daytimeBandEndHour;
     }
-    i = j + 1;
+
+    int endTs(int r) => tsSec[(runs[r].end - 1).clamp(0, n - 1)];
+    // Forward pass: which earlier run each run's chain starts at.
+    final chainStart = List<int>.filled(runs.length, 0);
+    for (var r = 1; r < runs.length; r++) {
+      final gap = tsSec[runs[r].start] - endTs(r - 1);
+      final from = chainStart[r - 1];
+      var chained = false;
+      if (gap >= 0 && gap < 60 * 60) {
+        chained = true;
+      } else if (gap >= 0 &&
+          gap <= AdvancedSleepStager.nightContinuationGapMin * 60) {
+        chained = overnightOnset(tsSec[runs[r].start]);
+        for (var q = from; !chained && q < r; q++) {
+          chained = overnightOnset(tsSec[runs[q].start]);
+        }
+      }
+      chainStart[r] = chained ? from : r;
+    }
+    final lastTs = tsSec[n - 1];
+    final unfinishedChains = <int>{
+      for (var r = 0; r < runs.length; r++)
+        if (lastTs - endTs(r) <= kUnfinishedNightEdgeSec) chainStart[r],
+    };
+    for (var r = 0; r < runs.length; r++) {
+      deferred[r] = unfinishedChains.contains(chainStart[r]);
+    }
+  }
+
+  var bestStart = -1, bestEnd = -1, bestDur = 0;
+  for (var r = 0; r < runs.length; r++) {
+    if (deferred[r]) continue;
+    if (runs[r].dur > bestDur) {
+      bestDur = runs[r].dur;
+      bestStart = runs[r].start;
+      bestEnd = runs[r].end;
+    }
   }
 
   if (bestStart < 0 || bestDur < minDurationSec) return null;
@@ -130,18 +207,5 @@ HrLedWindow? hrLedSleepWindow(
 
 /// Rolling median over a centered window of [win] samples, treating ≤0 / NaN as
 /// missing (they are skipped, not counted as 0). Output ≤0 marks "still missing".
-List<double> _rollingMedianValidOnly(List<double> xs, int win) {
-  final n = xs.length;
-  final out = List<double>.filled(n, 0);
-  final half = win ~/ 2;
-  for (var i = 0; i < n; i++) {
-    final lo = (i - half).clamp(0, n);
-    final hi = (i + half + 1).clamp(0, n);
-    final buf = <double>[];
-    for (var k = lo; k < hi; k++) {
-      if (xs[k].isFinite && xs[k] > 0) buf.add(xs[k]);
-    }
-    out[i] = buf.isEmpty ? 0 : (median(buf) ?? 0);
-  }
-  return out;
-}
+List<double> _rollingMedianValidOnly(List<double> xs, int win) =>
+    slidingMediansValidOnly(xs, win);

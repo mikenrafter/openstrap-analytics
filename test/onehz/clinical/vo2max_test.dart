@@ -47,13 +47,25 @@ void main() {
       expect(graded.value, greaterThan(flat.value!));
     });
 
-    test('walking bout uses the walking equation and still resolves', () {
+    test('a walking or hiking bout abstains', () {
       final m = vo2maxSubmaxEstimate(
-        speedMps: 1.4, // ~5 km/h, below the run threshold
+        speedMps: 1.4, // ~5 km/h, below the running range
         avgHrBpm: 120,
         boutDurationSec: 600,
         restingHrBpm: 58,
         hrMaxBpm: 180,
+      );
+      expect(m.present, isFalse);
+      expect(m.note, contains('below running pace'));
+    });
+
+    test('the start of the running range resolves', () {
+      final m = vo2maxSubmaxEstimate(
+        speedMps: vo2maxRunThresholdMps,
+        avgHrBpm: 150,
+        boutDurationSec: 600,
+        restingHrBpm: 58,
+        hrMaxBpm: 190,
       );
       expect(m.present, isTrue);
     });
@@ -84,7 +96,7 @@ void main() {
 
     test('too-easy effort (low %HRR) abstains', () {
       final m = vo2maxSubmaxEstimate(
-        speedMps: 1.2,
+        speedMps: 2.78,
         avgHrBpm: 70,
         boutDurationSec: 600,
         restingHrBpm: 55,
@@ -94,7 +106,8 @@ void main() {
       expect(m.note, contains('%HRR band'));
     });
 
-    test('hr_max too close to resting_hr abstains rather than divide-by-noise', () {
+    test('hr_max too close to resting_hr abstains rather than divide-by-noise',
+        () {
       final m = vo2maxSubmaxEstimate(
         speedMps: 2.78,
         avgHrBpm: 90,
@@ -115,6 +128,25 @@ void main() {
         hrMaxBpm: 185,
       );
       expect(m.present, isFalse);
+    });
+    test('non-finite heart-rate inputs abstain instead of throwing', () {
+      for (final (avg, rest, max) in [
+        (double.nan, 55.0, 185.0),
+        (double.infinity, 55.0, 185.0),
+        (150.0, double.nan, 185.0),
+        (150.0, 55.0, double.nan),
+        (150.0, 55.0, double.infinity),
+      ]) {
+        final m = vo2maxSubmaxEstimate(
+          speedMps: 3,
+          avgHrBpm: avg,
+          boutDurationSec: 600,
+          restingHrBpm: rest,
+          hrMaxBpm: max,
+        );
+        expect(m.present, isFalse, reason: 'avg=$avg rest=$rest max=$max');
+        expect(m.value, isNull);
+      }
     });
   });
 }

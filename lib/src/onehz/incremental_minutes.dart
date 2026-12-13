@@ -22,6 +22,11 @@ class _MinuteBill {
 /// Retains nonlinear TRIMP and energy contributions by caller-supplied key.
 /// Keys must be unique. Day duration must be a finite whole number of minutes,
 /// matching the batch dailyEnergy API's integer duration.
+// Banister 1991 / Morton 1990 TRIMP; Keytel 2005 / Mifflin-St Jeor 1990 / Tudor-
+// Locke 2019 energy. Retains identical keyed minute contributions; edits replace
+// them and dependency changes rebuild. Checked numeric field tolerance is
+// max(1e-9 absolute, 1e-8 relative); presence, tier, inputs, notes, minute keys,
+// counts, sources and abstention reasons match exactly.
 class IncrementalMinuteMetrics {
   final Map<int, _MinuteBill> _bills = {};
   final List<int> _keys = [];
@@ -43,6 +48,12 @@ class IncrementalMinuteMetrics {
     state._basalPerMinute = json['basalPerMinute'] == null
         ? null
         : _number(json['basalPerMinute'], finite: true);
+    // A basal rate is energy per minute at rest: never negative. A negative one
+    // would pass through an unchanged-parameter sync and price a walking minute
+    // at a negative surplus, which the next restore then refuses.
+    if (state._basalPerMinute != null && state._basalPerMinute! < 0) {
+      throw const FormatException('Invalid basal rate');
+    }
     if (json['parameters'] != null) {
       final parameters = json['parameters'];
       if (parameters is! List ||
@@ -142,6 +153,9 @@ class IncrementalMinuteMetrics {
     WorkoutUserProfile? profile,
     int dayMinutes = 1440,
     double? quietHrr,
+    // As in [strainScoreMetric]. Defaults to calibrating: leaving it out can
+    // only understate confidence, never claim a settled level.
+    bool quietSettled = false,
     bool force = false,
     bool includeMinuteSeries = true,
   }) {
@@ -204,8 +218,15 @@ class IncrementalMinuteMetrics {
       _energyPricer = profile == null || restingHr == null || maxHr == null
           ? null
           : Calories.minuteEnergyPricer(
-              profile: profile, hrmax: maxHr, restingHr: restingHr);
-      _basalPerMinute = _energyPricer?.basalKcalPerMin;
+              profile: profile,
+              hrmax: maxHr,
+              restingHr: restingHr,
+              basalKcalPerMin: reprice ? null : _basalPerMinute);
+      // Restoring the callable must not change an accepted checkpoint's rate.
+      // CLAIM(restored-minute-pricing): retained and new bills use that rate
+      // [minute_metrics_test: restored basal prices appended surplus].
+      // Parameter changes or force select the current profile's rate instead.
+      if (reprice) _basalPerMinute = _energyPricer?.basalKcalPerMin;
       _pricerReady = true;
     }
     if (reprice) {
@@ -288,10 +309,14 @@ class IncrementalMinuteMetrics {
             tier: Tier.estimate,
             inputs_used: const ['hr_per_min', 'resting_hr', 'max_hr'],
             note: 'Banister exponential TRIMP (wrist HR estimate)');
-    final strain = strainScoreMetric(trimp.value,
-        wakeMinutes: hr.length.toDouble(),
+    // Guarded per-minute form, same as the batch path: off-skin minutes are
+    // skipped and quiet minutes cannot cancel exercise.
+    final strain = strainScoreFromSeries(hr,
+        restingHr: restingHr,
+        maxHr: maxHr,
         quietHrr: quietHrr,
-        female: sex == Sex.female);
+        sex: sex,
+        quietSettled: quietSettled);
     final minutes = !includeMinuteSeries || _basalPerMinute == null
         ? null
         : Calories.assembleMinuteEnergySeries([
@@ -310,7 +335,8 @@ class IncrementalMinuteMetrics {
         trimp: trimp,
         strain: strain,
         minutes: minutes,
-        energy: _basalPerMinute == null
+        energy: _basalPerMinute == null ||
+                !Calories.dayEnergyPlausible(_basalPerMinute!, basal + active)
             ? null
             : (
                 total: basal + active,

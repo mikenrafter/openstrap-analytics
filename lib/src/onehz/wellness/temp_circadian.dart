@@ -83,13 +83,22 @@ class TempCircadian {
 /// and still be skin. All three are sensor properties, not physiology.
 class _TempCal {
   final String unit;
-  final double motionGate; // g of |‖a‖ − 1| above which an epoch is masked
+
+  /// g of |‖a‖ − 1| above which an epoch is masked. Null = the family sends
+  /// no accelerometer with its temperature (a ring), so nothing is masked.
+  final double? motionGate;
+
   /// One-sided settle band, in [unit]: a sample more than this far BELOW the
   /// night's median is not settled skin (see [nightlySkinTemp]). Null = this
   /// family has no measured band, so the settled mean REFUSES for it rather
   /// than borrow gen4's counts.
   final double? settleBandLow;
-  const _TempCal(this.unit, this.motionGate, this.settleBandLow);
+
+  /// True when [settleBandLow] was set on synthetic nights, not real ones:
+  /// the settled mean is then served at half confidence and says so.
+  final bool provisional;
+  const _TempCal(this.unit, this.motionGate, this.settleBandLow,
+      {this.provisional = false});
 }
 
 const Map<String, _TempCal> _tempCal = {
@@ -99,6 +108,19 @@ const Map<String, _TempCal> _tempCal = {
   // keeps 78.7 %. The band is ~6× the 6.47-count between-night SD and ~1.4× the
   // 29.3-count corpus-wide circadian range, so ordinary rhythm survives it.
   'gen4': _TempCal('adc_counts', 0.10, 40.0),
+  // gen4 since edge algo 146 (OpenStrap/edge#1057): skin temperature is the
+  // v24 u16@72 candidate (protocol parseV24Status), a different channel from
+  // the u16@68 the 40 counts above were measured on, so it gets its own band.
+  // 20 counts, measured on 5 real WHOOP 4.0 nights (one strap, one wearer,
+  // fw 41.17.6.0): the four clean nights keep 100.0 % of their sleep-window
+  // samples above (night median - 20); their lowest 1 % sits 11-17 counts
+  // below the median. The night with a 115-minute off-body segment (~58 counts
+  // below) keeps 67.9 %, so it refuses under the 0.80 floor. 15 counts would
+  // keep 99.9-100.0 %; 60 would let that segment through as skin. After a
+  // don the strap starts 264-313 and stays within 20 counts of its 2-3 h
+  // plateau after at most 6.5 minutes (10 counts: 18 min; 3 counts: 30 min).
+  // RELATIVE: no thermometer check yet, the 0.1 degC scale is not claimed.
+  'gen4_u16_72': _TempCal('adc_counts', 0.10, 20.0),
   // gen5 has NO measured band. The exports carry 106 (W5) and 933 (MG) non-zero
   // skin-temp rows in total — not one night clears the 60-sample floor — so
   // there is nothing to calibrate against. Scaling gen4's 40 counts by a
@@ -106,6 +128,18 @@ const Map<String, _TempCal> _tempCal = {
   // exactly what device.dart's contract forbids. Fill this in from gen5 nights,
   // not from arithmetic.
   'gen5': _TempCal('centi_c', 0.04, null),
+  // The rings (Ultrahuman, Colmi, Oura): finger skin temperature in centi-°C,
+  // one reading per 5-minute record (Colmi: per 30-minute slot; Oura: per
+  // temperature event), no accelerometer beside it. PROVISIONAL, set on synthetic nights because no real ring
+  // night exists yet (test/onehz/wellness_test.dart, "ring settle band"):
+  // a settled finger night sits within ~0.3 °C of its own median with a
+  // ~1.5 °C rise over the first half hour after onset, while a ring that is
+  // loose or just put on reads 2-5 °C low. 150 centi-°C keeps every clean
+  // synthetic night whole and trims every cold segment. Replace from real
+  // ring nights, the way gen4's 40 counts were measured.
+  'ultrahuman': _TempCal('centi_c', null, 150.0, provisional: true),
+  'colmi': _TempCal('centi_c', null, 150.0, provisional: true),
+  'oura': _TempCal('centi_c', null, 150.0, provisional: true),
 };
 
 /// A nightly skin-temp mean that knows how much of the night it is made of.
@@ -119,11 +153,16 @@ class SettledSkinTemp {
 
   /// `adc_counts` (gen4) or `centi_c` (gen5). Never °C on screen.
   final String unit;
-  const SettledSkinTemp(this.mean, this.settledFraction, this.unit);
+
+  /// The family's settle band was set on synthetic nights ([_TempCal]).
+  final bool provisional;
+  const SettledSkinTemp(this.mean, this.settledFraction, this.unit,
+      {this.provisional = false});
   Map<String, dynamic> toJson() => {
         'mean': round6(mean),
         'settled_fraction': round6(settledFraction),
         'unit': unit,
+        if (provisional) 'provisional': true,
       };
 }
 
@@ -199,14 +238,17 @@ Metric<SettledSkinTemp> nightlySkinTemp(
     );
   }
   return Metric<SettledSkinTemp>(
-    value: SettledSkinTemp(mean(kept)!, frac, cal.unit),
-    confidence: frac.clamp(0.0, 1.0),
+    value: SettledSkinTemp(mean(kept)!, frac, cal.unit,
+        provisional: cal.provisional),
+    confidence: frac.clamp(0.0, 1.0) * (cal.provisional ? 0.5 : 1.0),
     tier: Tier.relative,
     inputs_used: inputs,
     note: 'RELATIVE nightly skin-temp mean over the SETTLED portion only '
         '(${round6(frac)} of valid samples, band ${cal.settleBandLow} '
         '${cal.unit} below the night median; one-sided so a fever passes). '
-        'Unit is ${cal.unit} — never °C, never compared across families.',
+        'Unit is ${cal.unit} — never °C, never compared across families.'
+        '${cal.provisional ? ' PROVISIONAL band (synthetic nights, no real '
+            'night of this family yet): half confidence.' : ''}',
   );
 }
 
@@ -226,6 +268,14 @@ Metric<SettledSkinTemp> nightlySkinTemp(
 /// every import, every raw replay — REFUSES, because a gen4 ADC count and a
 /// gen5 centi-°C in the same array cannot be told apart afterwards.
 ///
+/// [tzOffsetResolver] maps a unix-second timestamp to the UTC offset (seconds)
+/// in effect at that instant. The acrophase is a clock time and the IS profile
+/// is an hour-of-day profile, so both must be built on LOCAL time: on raw
+/// epoch time the peak comes out as the UTC hour (5.5 h out for a UTC+5:30
+/// user), and a DST change inside the record shifts real behaviour by an hour
+/// against the grid. Resolved per timestamp for that reason. When omitted the
+/// machine's local offset at each instant is used, as in `segmentSleep`.
+///
 /// Returns a RELATIVE-tier metric (phase only). Absent if too little data.
 Metric<TempCircadian> tempCircadian(
   List<AdcSample> samples, {
@@ -233,6 +283,7 @@ Metric<TempCircadian> tempCircadian(
   List<AccelSample>? accel,
   double? motionGate,
   int epochMin = 60,
+  int Function(int tsSec)? tzOffsetResolver,
 }) {
   const inputs = ['skin_temp_adc', 'device_family'];
   final cal = calibrationFor(_tempCal, deviceFamily);
@@ -244,14 +295,20 @@ Metric<TempCircadian> tempCircadian(
     );
   }
   final gate = motionGate ?? cal.motionGate;
+  final int Function(int tsSec) tzAt = tzOffsetResolver ??
+      (int tsSec) => DateTime.fromMillisecondsSinceEpoch(
+            tsSec * 1000,
+            isUtc: false,
+          ).timeZoneOffset.inSeconds;
   // De-mask: drop invalid + high-motion epochs.
   final ts = <double>[];
+  final utcTs = <double>[];
   final adc = <double>[];
   var deMasked = 0;
   for (var i = 0; i < samples.length; i++) {
     final s = samples[i];
     if (!s.valid) continue;
-    if (accel != null && i < accel.length) {
+    if (gate != null && accel != null && i < accel.length) {
       final a = accel[i];
       if (a.valid) {
         final mag = math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
@@ -261,14 +318,17 @@ Metric<TempCircadian> tempCircadian(
         }
       }
     }
-    ts.add(s.tsMs);
+    // Local wall-clock ms: everything downstream reads hour-of-day off this.
+    ts.add(s.tsMs + tzAt((s.tsMs / 1000).floor()) * 1000.0);
+    utcTs.add(s.tsMs);
     adc.add(s.adc);
   }
 
   if (adc.length < 4) {
     return Metric<TempCircadian>.absent(
       tier: Tier.relative,
-      inputs_used: accel == null ? inputs : [...inputs, 'accel'],
+      inputs_used:
+          gate == null || accel == null ? inputs : [...inputs, 'accel'],
       note: 'too few valid temp epochs for circadian analysis',
     );
   }
@@ -278,52 +338,68 @@ Metric<TempCircadian> tempCircadian(
   final cos = cosinor(tHours, adc, periodHours: 24);
 
   // --- Nonparametric IS/IV/RA/L5/M10 ---
-  final np = _nonparam(ts, adc, epochMin: epochMin);
+  final np = _nonparam(utcTs, ts, adc, epochMin: epochMin);
 
-  if (cos.value == null && np == null) {
+  // This metric is the phase. A fit whose zero-amplitude test did not reject
+  // has no acrophase, so it is not reported (nor allowed to set confidence);
+  // the nonparametric half stands on its own.
+  final fit = cos.value?.acrophaseHours == null ? null : cos.value;
+
+  if (fit == null && np == null) {
     return Metric<TempCircadian>.absent(
       tier: Tier.relative,
-      inputs_used: inputs,
+      inputs_used:
+          gate == null || accel == null ? inputs : [...inputs, 'accel'],
       note: 'circadian fit degenerate',
     );
   }
 
   // Confidence: tie to cosinor R² when present, else a modest np-only value.
-  final conf = cos.value != null ? (cos.value!.r2).clamp(0.1, 0.9) : 0.3;
+  final conf = fit != null ? fit.r2.clamp(0.1, 0.9) : 0.3;
   return Metric<TempCircadian>(
-    value: TempCircadian(cos.value, np, cal.unit),
+    value: TempCircadian(fit, np, cal.unit),
     confidence: conf,
     tier: Tier.relative,
-    inputs_used: accel == null ? inputs : [...inputs, 'accel'],
+    inputs_used: gate == null || accel == null ? inputs : [...inputs, 'accel'],
     note: 'RELATIVE skin-temp phase only (no °C/fever/core). Wrist temp is '
         'ANTIPHASE to core; activity-demasked epochs dropped=$deMasked '
-        '(gate=${gate}g). Amplitude is in ${cal.unit} — never compare it '
-        'across device families. M10/L5/RA are WITHHELD: the series is '
+        '(gate=${gate == null ? 'none, no accel' : '${gate}g'}). Amplitude '
+        'is in ${cal.unit} — never compare it across device families. M10/L5/RA are WITHHELD: the series is '
         'median-centred, so RA divides by a quantity that crosses zero.',
   );
 }
 
 /// Witting/van Someren nonparametric circadian statistics. Bins the series into
-/// fixed [epochMin]-minute epochs aligned to wall-clock (hour-of-day from
-/// tsMs), averages within epoch, then computes IS/IV/RA/L5/M10.
+/// fixed [epochMin]-minute epochs, averages within epoch, then computes IS/IV.
+///
+/// The chronology (which epoch follows which, for IV and coverage) runs on
+/// [utcMs]; the epoch-of-day each epoch contributes to IS is read off
+/// [localMs]. Binning the chronology on local time folds the two occurrences
+/// of a repeated fall-back hour into one epoch, dropping a step from IV.
 CircadianNonparam? _nonparam(
-  List<double> tsMs,
+  List<double> utcMs,
+  List<double> localMs,
   List<double> adc, {
   required int epochMin,
 }) {
-  if (tsMs.isEmpty) return null;
+  if (utcMs.isEmpty) return null;
   final epochsPerDay = (24 * 60) ~/ epochMin;
   if (epochsPerDay < 5) return null;
   final epochMs = epochMin * 60 * 1000.0;
 
   // Bin into absolute epoch index (continuous timeline), averaging samples.
+  // The UTC grid is shifted by the first sample's offset so its edges fall on
+  // local epoch boundaries (offsets change by whole hours).
+  final refOffMs = localMs[0] - utcMs[0];
   final sums = <int, double>{};
   final counts = <int, int>{};
+  final eodOf = <int, int>{};
   var minBin = 1 << 62, maxBin = -(1 << 62);
-  for (var i = 0; i < tsMs.length; i++) {
-    final bin = (tsMs[i] / epochMs).floor();
+  for (var i = 0; i < utcMs.length; i++) {
+    final bin = ((utcMs[i] + refOffMs) / epochMs).floor();
     sums[bin] = (sums[bin] ?? 0) + adc[i];
     counts[bin] = (counts[bin] ?? 0) + 1;
+    eodOf.putIfAbsent(bin, () => (localMs[i] / epochMs).floor() % epochsPerDay);
     if (bin < minBin) minBin = bin;
     if (bin > maxBin) maxBin = bin;
   }
@@ -371,8 +447,7 @@ CircadianNonparam? _nonparam(
   for (var i = 0; i < series.length; i++) {
     final v = series[i];
     if (v == null) continue;
-    final eod = (minBin + i) % epochsPerDay; // epoch-of-day
-    final idx = eod < 0 ? eod + epochsPerDay : eod;
+    final idx = eodOf[minBin + i]!; // local epoch-of-day
     phaseSum[idx] += v;
     phaseN[idx] += 1;
   }

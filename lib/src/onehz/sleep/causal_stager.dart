@@ -91,6 +91,11 @@ import 'cardio_stager.dart'
         weightedAxisScore;
 import 'segment.dart' show kMaxSleepConfidence;
 
+// Published staging basis inherited from cardioStager(): Long 2016; Fonseca
+// 2015/2018. This unpublished past-only adaptation is an internal rule,
+// ESTIMATE with low
+// confidence; trailing windows and baselines intentionally differ from
+// retrospective staging.
 /// Epoch length (s). Fixed: every cutoff inherited from [cardioStager] is
 /// specified at 30 s.
 const int kCausalEpochSec = 30;
@@ -313,7 +318,7 @@ class CausalEpochRow {
     if (vals.any((v) => v != null && !v.isFinite)) return null;
     final li = j[10];
     if (li != null && (li is! int || li < 0 || li > 2)) return null;
-    return CausalEpochRow(
+    final row = CausalEpochRow(
       epoch: (j[0] as num).toInt(),
       hrN: (j[1] as num).toInt(),
       hrOffN: (j[2] as num).toInt(),
@@ -326,7 +331,35 @@ class CausalEpochRow {
       lfhf: vals[5],
       label: li == null ? null : CausalStage.values[li as int],
     );
+    // Cross-field invariants a row built by the stager always satisfies. A row
+    // that breaks one would pass `usable` and then fail inside a decision
+    // (motion is read for every usable row), so it is refused here and the
+    // caller restarts, as the persistence contract says.
+    if (row.hrN < 0 ||
+        row.hrOffN < 0 ||
+        row.accelN < 0 ||
+        row.hrN > kCausalEpochSec ||
+        row.hrOffN > kCausalEpochSec ||
+        row.accelN > kCausalEpochSec) {
+      return null;
+    }
+    if (row.usable && row.motion == null) return null;
+    // A label is only ever decided for a usable row.
+    if (row.label != null && !row.usable) return null;
+    return row;
   }
+
+  /// Whether every measured feature is the same (null counts as the same).
+  bool sameFeatures(CausalEpochRow o) =>
+      hrN == o.hrN &&
+      hrOffN == o.hrOffN &&
+      accelN == o.accelN &&
+      motion == o.motion &&
+      hr == o.hr &&
+      hrSd == o.hrSd &&
+      sdnn == o.sdnn &&
+      rk == o.rk &&
+      lfhf == o.lfhf;
 }
 
 /// The carried state. Plain data: JSON-serialisable and isolate-sendable.
@@ -514,7 +547,8 @@ abstract final class CausalStager {
     // 2. Feature rows ---------------------------------------------------------
     final newest = m.newestSec;
     final kLatest = newest == null ? -1 : ((newest + 1) ~/ kCausalEpochSec) - 1;
-    final rows = _rebuildRows(st, cfg, m, kLatest);
+    final rebuilt = _rebuildRows(st, cfg, m, kLatest);
+    final rows = rebuilt.rows;
 
     // 3. Bookkeeping that goes into the next state ----------------------------
     final usableSec = m.latestUsableSec ?? st.lastUsableSec;
@@ -574,18 +608,10 @@ abstract final class CausalStager {
       return no(CausalAbstention.warmup,
           note: _warmNote(usableCount, cfg.warmupEpochs), row: row);
     }
-    final firstEpoch = rows.first.epoch;
-    final from = math.max(firstEpoch, kLatest - cfg.warmupEpochs + 1);
-    final span = kLatest - from + 1;
-    var recentUsable = 0, recentRr = 0;
-    for (var e = from; e <= kLatest; e++) {
-      final r = byEpoch[e];
-      if (r != null && r.usable) {
-        recentUsable++;
-        if (r.sdnn != null) recentRr++;
-      }
-    }
-    if (recentUsable / span < minHrCoverage) {
+    final recent = _recentCoverage(byEpoch, rows.first.epoch, kLatest, cfg);
+    final span = recent.span;
+    final recentUsable = recent.usable, recentRr = recent.rr;
+    if (!recent.ok) {
       return no(CausalAbstention.lowCoverage, row: row);
     }
 
@@ -630,7 +656,7 @@ abstract final class CausalStager {
     trace['lfhf'] = row.lfhf;
     trace['hrCoverage'] = hrCov;
     trace['rrCoverage'] = rrCov;
-    final why = _explain(rows, kLatest, cfg);
+    final why = _explain(rows, kLatest, cfg, rebuilt.latest);
     if (why != null) trace.addAll(why);
 
     return CausalStageObservation(
@@ -848,13 +874,14 @@ List<List<double>> _spliceSec(
 
 // ── Feature rows ─────────────────────────────────────────────────────────────
 
-List<CausalEpochRow> _rebuildRows(
+({List<CausalEpochRow> rows, _Decision? latest}) _rebuildRows(
     CausalStagerState st, CausalStagerConfig cfg, _Merged m, int kLatest) {
   final oldestKept = kLatest - cfg.historyEpochs + 1;
   final byEpoch = <int, CausalEpochRow>{
     for (final r in st.rows)
       if (r.epoch >= oldestKept && r.epoch <= kLatest) r.epoch: r
   };
+  _Decision? latest;
   final dirty = m.dirtyFromSec;
   if (dirty != null && kLatest >= 0) {
     final kLo = math.max((dirty / kCausalEpochSec).floor(), math.max(0, oldestKept));
@@ -879,16 +906,28 @@ List<CausalEpochRow> _rebuildRows(
       }
       // Decide labels in epoch order, each on baselines built from rows up to
       // and including its own epoch — never later ones.
+      final before = {for (final r in st.rows) r.epoch: r};
       for (var k = kLo; k <= kLatest; k++) {
         final row = byEpoch[k];
         if (row == null) continue;
+        // Once history has rolled over, the rows an earlier epoch's baseline
+        // used are gone, so a re-decision here would run on a shorter baseline
+        // and could clear (or change) a label that nothing about the epoch has
+        // changed. An unchanged row keeps the label it was decided with.
+        final truncated = oldestKept > 0 && k - cfg.historyEpochs + 1 < oldestKept;
+        final prior = before[k];
+        if (truncated && prior != null && prior.sameFeatures(row)) {
+          byEpoch[k] = row.withLabel(prior.label);
+          continue;
+        }
         final d = _decide(byEpoch, k, cfg);
+        if (k == kLatest) latest = d;
         byEpoch[k] = row.withLabel(d?.stage);
       }
     }
   }
   final keys = byEpoch.keys.toList()..sort();
-  return [for (final k in keys) byEpoch[k]!];
+  return (rows: [for (final k in keys) byEpoch[k]!], latest: latest);
 }
 
 CausalEpochRow? _buildRow(int k, Map<int, double> hrBy,
@@ -940,7 +979,7 @@ CausalEpochRow? _buildRow(int k, Map<int, double> hrBy,
     final w300 = cleanRrBeatsBetween(rrV, rrTs, endMs - _sdnnWinSec * 1000.0, endMs);
     if (w300.beats.length >= 5) sdnn = stddev(w300.beats);
     final w180 = cleanRrBeatsBetween(rrV, rrTs, endMs - _remWinSec * 1000.0, endMs);
-    final rem = remFeaturesFromBeats(w180.beats, w180.tsSec);
+    final rem = remFeaturesFromBeats(w180.beats, w180.tsSec, w180.seam);
     rk = rem.rk;
     lfhf = rem.lfhf;
   }
@@ -970,12 +1009,41 @@ class _Decision {
       this.hrMed, this.bigMove);
 }
 
+/// The recent-coverage rule for epoch [k]: of the last `warmupEpochs` epochs
+/// (fewer at the start of the held history, from [firstEpoch]) enough must be
+/// usable. One rule for [observe] and for [_decide], so an epoch the observer
+/// would abstain on never gets a stored label that a later run could count.
+({int usable, int rr, int span, bool ok}) _recentCoverage(
+    Map<int, CausalEpochRow> byEpoch, int firstEpoch, int k,
+    CausalStagerConfig cfg) {
+  final from = math.max(firstEpoch, k - cfg.warmupEpochs + 1);
+  final span = k - from + 1;
+  var usable = 0, rr = 0;
+  for (var e = from; e <= k; e++) {
+    final r = byEpoch[e];
+    if (r != null && r.usable) {
+      usable++;
+      if (r.sdnn != null) rr++;
+    }
+  }
+  return (
+    usable: usable,
+    rr: rr,
+    span: span,
+    ok: usable / span >= minHrCoverage
+  );
+}
+
 /// Decide epoch [k] using only usable rows with epoch in (k - historyEpochs, k].
-/// Null when [k] is unusable or fewer than `warmupEpochs` usable rows exist.
+/// Null when [k] is unusable, fewer than `warmupEpochs` usable rows exist, or
+/// the recent-coverage rule of [observe] fails.
 _Decision? _decide(
     Map<int, CausalEpochRow> byEpoch, int k, CausalStagerConfig cfg) {
   final row = byEpoch[k];
   if (row == null || !row.usable) return null;
+  if (!_recentCoverage(byEpoch, byEpoch.keys.reduce(math.min), k, cfg).ok) {
+    return null;
+  }
   final base = <CausalEpochRow>[
     for (var e = k - cfg.historyEpochs + 1; e <= k; e++)
       if (byEpoch[e] != null && byEpoch[e]!.usable) byEpoch[e]!
@@ -985,8 +1053,9 @@ _Decision? _decide(
   // Motion thresholds: whole-window scalars (as offline: only the absolute
   // magnitude references needed to be local). MAD 0 ⇒ the motion axis abstains.
   final motSample = [for (final r in base) r.motion!];
-  final motMed = median(motSample) ?? 0;
-  final motMadRaw = mad(motSample) ?? 0;
+  final motStats = _medMad(motSample);
+  final motMed = motStats?.med ?? 0;
+  final motMadRaw = motStats?.mad ?? 0;
   final motUsable = motMadRaw > 0 && motMadRaw.isFinite;
   final motMad = motUsable ? motMadRaw : 0.0;
   final stillCut = motMed + 1.5 * motMad;
@@ -1035,16 +1104,16 @@ _Decision? _decide(
       if (still(r) && r.hrSd != null && r.hrSd! > 0) r.hrSd!
   ];
   final rkZ = (sleepRk.length >= 4 && row.rk != null)
-      ? RobustScale.of(sleepRk)?.z(row.rk!)
+      ? _robustScale(sleepRk)?.z(row.rk!)
       : null;
   final sdnnZ = (sleepSdnn.length >= 4 && row.sdnn != null)
-      ? RobustScale.of(sleepSdnn)?.z(row.sdnn!)
+      ? _robustScale(sleepSdnn)?.z(row.sdnn!)
       : null;
   final lfhfZ = (sleepLfhf.length >= 4 && row.lfhf != null)
-      ? RobustScale.of(sleepLfhf)?.z(row.lfhf!)
+      ? _robustScale(sleepLfhf)?.z(row.lfhf!)
       : null;
   final hrSdZ = (sleepHrSd.length >= 4 && row.hrSd != null && row.hrSd! > 0)
-      ? RobustScale.of(sleepHrSd)?.z(row.hrSd!)
+      ? _robustScale(sleepHrSd)?.z(row.hrSd!)
       : null;
   final remScore = weightedAxisScore([
     (rkZ, kRemWeightRk),
@@ -1060,11 +1129,50 @@ _Decision? _decide(
       hrArousal, hrP25, hrMed, big);
 }
 
+/// Median and scaled MAD of [sample] from one sort: the sorted |x - med| list
+/// is built by merging the two runs either side of the median. Same values as
+/// `median` + `mad`. Finite inputs only (rows that pass `usable`).
+({double med, double mad})? _medMad(List<double> sample) {
+  if (sample.isEmpty) return null;
+  final a = [...sample]..sort();
+  final m = percentileSorted(a, 50)!;
+  var p = 0;
+  while (p < a.length && a[p] < m) {
+    p++;
+  }
+  final dev = List<double>.filled(a.length, 0);
+  var l = p - 1, r = p, o = 0;
+  while (l >= 0 && r < a.length) {
+    final dl = (a[l] - m).abs(), dr = (a[r] - m).abs();
+    if (dl <= dr) {
+      dev[o++] = dl;
+      l--;
+    } else {
+      dev[o++] = dr;
+      r++;
+    }
+  }
+  while (l >= 0) {
+    dev[o++] = (a[l--] - m).abs();
+  }
+  while (r < a.length) {
+    dev[o++] = (a[r++] - m).abs();
+  }
+  return (med: m, mad: percentileSorted(dev, 50)! * 1.4826);
+}
+
+/// [RobustScale.of] on one sort.
+RobustScale? _robustScale(List<double> s) {
+  if (s.length < 2) return null;
+  final x = _medMad(s)!;
+  return x.mad == 0 ? null : RobustScale(x.med, x.mad);
+}
+
 /// Trace fields for the newest epoch's decision, recomputed (not stored).
 Map<String, Object?>? _explain(
-    List<CausalEpochRow> rows, int k, CausalStagerConfig cfg) {
-  final byEpoch = {for (final r in rows) r.epoch: r};
-  final d = _decide(byEpoch, k, cfg);
+    List<CausalEpochRow> rows, int k, CausalStagerConfig cfg,
+    [_Decision? known]) {
+  final d = known ?? _decide({for (final r in rows) r.epoch: r}, k, cfg);
   if (d == null) return null;
   return {
     'remScore': d.remScore,

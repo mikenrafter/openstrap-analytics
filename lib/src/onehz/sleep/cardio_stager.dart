@@ -61,8 +61,9 @@
 // TODO: re-run the DREAMT effect size for RMSSD at ±90 s and publish both
 // numbers side by side. DO NOT move the shipped weights on the strength of
 // this — it says the measurement is untrustworthy, not which way it moves.
-// Post: Webster continuity rescore (bridges brief arousals into sleep — this is
-// what kills the over-call) + consolidateSleepStages (no single-epoch flicker).
+// Post: arousal-bridging continuity smoother (bridges brief arousals into sleep
+// — this is what kills the over-call; it is NOT Webster's rescore, see
+// `_websterRescore`) + consolidateSleepStages (no single-epoch flicker).
 //
 // LOCAL vs WHOLE-NIGHT baselines (2026-07, real-data root cause): a real WHOOP-4
 // capture showed BOTH the motion and HR features have night-scale
@@ -77,7 +78,9 @@
 // tier ESTIMATE; confidence reflects RR coverage (RMSSD drives REM/deep).
 
 import 'dart:math' as math;
+import 'dart:typed_data';
 import '../types.dart';
+import 'cardio_row_cache.dart';
 import '../util.dart';
 import 'accounting.dart' show SleepStage;
 import 'stager.dart' show StagerResult, consolidateSleepStages;
@@ -88,7 +91,26 @@ class CardioStagerResult {
   final StagerResult base;
   final List<bool> deepFlag;
   final double confidence;
-  const CardioStagerResult(this.base, this.deepFlag, this.confidence);
+
+  /// Per-epoch REM / deep scores as the classify loop computed them, BEFORE
+  /// the mode filter, Webster rescore and consolidation. Null where the epoch
+  /// was decided wake first (no score taken) or no axis was measurable. Same
+  /// length as `base.stages`, or empty when the stager abstained or the result
+  /// was built without them. Read through `epochEvidence` (stage_ranges.dart).
+  final List<double?> remScores;
+  final List<double?> deepScores;
+
+  /// Per-epoch: the epoch carried at least one valid HR sample.
+  final List<bool> hrCovered;
+
+  const CardioStagerResult(
+    this.base,
+    this.deepFlag,
+    this.confidence, {
+    this.remScores = const [],
+    this.deepScores = const [],
+    this.hrCovered = const [],
+  });
 }
 
 const int _epochSec = 30;
@@ -316,9 +338,15 @@ class SleepUserProfile {
 
 /// One night's observed sleep baselines, emitted by [cardioStager] for folding
 /// into a [SleepUserProfile]. [epochs] = staged epoch count (lets the caller
-/// pick the MAIN sleep among a night's sessions/naps, and reject short naps).
+/// reject short naps). [startTsSec]/[endTsSec] = the staged window in epoch
+/// seconds, which is what ties an observation to ITS night: among the sessions
+/// a search window stages, the epoch count alone cannot tell the night the
+/// caller chose from a longer session of the day before. Null when the caller
+/// did not know the window (the fold then has nothing to match on).
 class SleepNightObservation {
   final int epochs;
+  final int? startTsSec;
+  final int? endTsSec;
   final double? hrFloorP5;
   final double? hrFloorP25;
   final double? hrSleepMedian;
@@ -331,6 +359,8 @@ class SleepNightObservation {
   final double? rkMed;
   const SleepNightObservation({
     required this.epochs,
+    this.startTsSec,
+    this.endTsSec,
     this.hrFloorP5,
     this.hrFloorP25,
     this.hrSleepMedian,
@@ -350,6 +380,13 @@ class SleepNightObservation {
 /// `AdvancedSleepStager` with no param seam of its own). Single-isolate,
 /// synchronous-scope use only.
 SleepUserProfile? cardioUserProfile;
+
+/// Whether a run of wake epochs that rests on heart rate alone is kept. On: it
+/// needs a big movement inside the run or within [_wakeMoveMarginEpochs] of its
+/// ends, else it is scored as sleep. Off: the previous behaviour. A switch
+/// (not a parameter) so an evaluation can run both in one process.
+bool cardioWakeNeedsMotion = true;
+const int _wakeMoveMarginEpochs = 2;
 
 /// When true, [cardioStager] appends one [SleepNightObservation] per run to an
 /// internal buffer. The edge sets this before a night's staging and reads the
@@ -380,19 +417,84 @@ void resetCardioObservations() => _cardioObservations.clear();
 ///   clock as `accel[i].tsMs`, ASCENDING in [rrTsMs] (the per-epoch window
 ///   gather lower-bounds into it). Sparse/empty is fine — REM/deep just lean
 ///   more on HR and confidence drops.
+/// [runStarts] sample indices (ascending, each a multiple of one epoch's
+///   worth of samples) where a new contiguous recording run begins, when the
+///   input is several runs separated by unrecorded gaps and laid end to end.
+///   See [classifyCardioEpochs]' `segmentStarts` for what that changes.
 CardioStagerResult cardioStager(
   List<double> hr1hz,
   List<AccelSample> accel, {
   List<double> rrMs = const [],
   List<double> rrTsMs = const [],
+  List<int> runStarts = const [],
   int epochSec = _epochSec,
   SleepUserProfile? userProfile,
   double remScoreCut = _remScoreCut,
   double deepScoreCut = _deepScoreCut,
+  CardioRowCache? rowCache,
 }) {
-  // Explicit arg wins (unit tests); else the ambient profile the edge set for
-  // this staging pass; else null ⇒ pure per-night-local (cold-start behavior).
-  final profile = userProfile ?? cardioUserProfile;
+  final features = cardioEpochFeatures(
+    hr1hz,
+    accel,
+    rrMs: rrMs,
+    rrTsMs: rrTsMs,
+    runStarts: runStarts,
+    epochSec: epochSec,
+    rowCache: rowCache,
+  );
+  final n = math.min(hr1hz.length, accel.length);
+  final cadence = runStarts.isEmpty ? null : sampleCadenceSeconds(
+      [for (var i = 0; i < n; i++) accel[i].tsMs / 1000.0]);
+  final perEpoch = math.max(1, (epochSec / (cadence ?? 1)).round());
+  // The staged window, for the observation this call may record.
+  final firstMs = n > 0 ? accel[0].tsMs : double.nan;
+  final lastMs = n > 0 ? accel[n - 1].tsMs : double.nan;
+  return classifyCardioEpochs(
+    features,
+    epochSec: epochSec,
+    startTsSec: firstMs.isFinite ? (firstMs / 1000).floor() : null,
+    endTsSec: lastMs.isFinite ? (lastMs / 1000).ceil() : null,
+    segmentStarts: [for (final i in runStarts)
+      if (i > 0 && i ~/ perEpoch < features.length) i ~/ perEpoch],
+    userProfile: userProfile ?? cardioUserProfile,
+    remScoreCut: remScoreCut,
+    deepScoreCut: deepScoreCut,
+  );
+}
+
+/// Extracts the raw per-epoch inputs consumed by [classifyCardioEpochs].
+///
+/// The returned rows cover `[startEpoch, endEpoch)`, clamped to the session's
+/// complete epoch grid. A row for epoch `e` depends on: its own `perEpoch`
+/// samples of [hr1hz] and [accel]; accel magnitudes from `300 s / 2` on either
+/// side of that epoch's start/end for its local 1 g median (clipped at the
+/// session bounds); [rrMs]/[rrTsMs] in the inclusive ±150 s window centred on
+/// the epoch for RMSSD/SDNN; and those inputs in the inclusive ±90 s window
+/// for LF/HF and R(k). It also depends on the full input's measured accel
+/// cadence, its clipped length, [epochSec], and the absolute accel timestamps
+/// that define the RR windows. No row depends on neighbouring feature rows or
+/// any user profile/classification setting.
+///
+/// [rrTsMs] must be non-decreasing when it is paired with [rrMs]. Invalid grid
+/// inputs return zero rows, as does a session with fewer than three epochs.
+// Reformulates cardioStager() feature extraction and classification: van Hees
+// 2013 motion and Long 2016 / Fonseca 2015/2018 cardiorespiratory staging.
+// Internal fitted weights and rules remain ESTIMATE with low confidence.
+// Session-onset anchoring and post-gap re-anchoring preserve the pre-bump grid;
+// shared arithmetic preserves labels except for separately documented
+// RR/spectral changes. Cached rows require matching dependencies; missing phases
+// are recomputed.
+CardioEpochFeatures cardioEpochFeatures(
+  List<double> hr1hz,
+  List<AccelSample> accel, {
+  List<double> rrMs = const [],
+  List<double> rrTsMs = const [],
+  List<int> runStarts = const [],
+  int epochSec = _epochSec,
+  int startEpoch = 0,
+  int? endEpoch,
+  CardioRowCache? rowCache,
+}) {
   // `_cleanBeatsInWindow` binary-searches this, so it has to be non-decreasing.
   // The producer guarantees it — beats inherit their record's second and the
   // records are sorted, and the one path that folds in loose live beats
@@ -422,7 +524,7 @@ CardioStagerResult cardioStager(
   // the Webster/Cole-Kripke continuity rules below are specified at this epoch
   // length. Stretching `epochSec` to fit the device would make a number appear
   // where the evidence for it does not; abstain instead.
-  if (cadenceSec == null || cadenceSec > epochSec) return _abstain(epochSec);
+  if (cadenceSec == null || cadenceSec > epochSec) return _emptyCardioFeatures;
   final perEpoch = math.max(1, (epochSec / cadenceSec).round());
   // `perEpoch` samples at this cadence must actually SPAN `epochSec` — a
   // cadence that does not divide it evenly (4 s against a 30 s epoch rounds
@@ -434,9 +536,40 @@ CardioStagerResult cardioStager(
   // Abstain rather than publish a grid whose real spacing does not match its
   // own label.
   if ((perEpoch * cadenceSec - epochSec).abs() > 1e-6)
-    return _abstain(epochSec);
+    return _emptyCardioFeatures;
   final nEpoch = n ~/ perEpoch;
-  if (nEpoch < 3) return _abstain(epochSec);
+  if (nEpoch < 3) return _emptyCardioFeatures;
+
+  assert(runStarts.every((i) => i % perEpoch == 0),
+      'runStarts must fall on epoch boundaries');
+  final segmentStarts = [for (final i in runStarts)
+    if (i > 0 && i ~/ perEpoch < nEpoch) i ~/ perEpoch];
+  final segOf = _segmentOfEpoch(segmentStarts, nEpoch);
+  final firstEpoch = startEpoch.clamp(0, nEpoch);
+  final lastEpoch = (endEpoch ?? nEpoch).clamp(firstEpoch, nEpoch);
+  final rows = lastEpoch - firstEpoch;
+
+  // The cache is deliberately inserted before the acceleration magnitude and
+  // median work. A hit avoids the Lomb–Scargle calculation AND all of the
+  // otherwise per-pass feature extraction. A miss range delegates back to this
+  // exact routine with the same full arrays, so its local median's clipped
+  // bounds and every floating-point operation remain byte-for-byte unchanged.
+  if (rowCache != null) {
+    return _cachedCardioEpochFeatures(
+      hr1hz,
+      accel,
+      rrMs,
+      rrTsMs,
+      epochSec,
+      n,
+      cadenceSec,
+      perEpoch,
+      firstEpoch,
+      lastEpoch,
+      rowCache,
+      runStarts,
+    );
+  }
 
   // ── per-second ENMO (motion) against a LOCALLY-ADAPTIVE 1 g reference ──────
   // A single whole-night gravity-magnitude reference (the old approach) is
@@ -465,70 +598,264 @@ CardioStagerResult cardioStager(
   const int _gRefWinSec = 300; // 5 min window, centered per epoch
   // …in SAMPLES at the measured cadence. 300 at 1 Hz, unchanged.
   final gRefHalf = math.max(1, (_gRefWinSec / cadenceSec).round()) ~/ 2;
-  final gRefByEpoch = List<double>.filled(nEpoch, 1.0);
-  for (var e = 0; e < nEpoch; e++) {
-    final es = e * perEpoch;
-    final lo = math.max(0, es - gRefHalf);
-    final hi = math.min(n, es + perEpoch + gRefHalf);
-    gRefByEpoch[e] = median(mag.sublist(lo, hi)) ?? 1.0;
-  }
+  final gRefByEpoch = segmentStarts.isEmpty
+      ? _epochGRefMedians(mag, perEpoch, gRefHalf, firstEpoch, lastEpoch)
+      : [for (var e = firstEpoch; e < lastEpoch; e++)
+          median(mag.sublist(
+              math.max(segOf.lo[e] * perEpoch, e * perEpoch - gRefHalf),
+              math.min(segOf.hi[e] == nEpoch ? n : segOf.hi[e] * perEpoch,
+                  (e + 1) * perEpoch + gRefHalf))) ?? 1.0];
 
   // ── per-epoch features ─────────────────────────────────────────────────────
-  final motion = List<double>.filled(nEpoch, 0);
-  final hr = List<double>.filled(nEpoch, double.nan);
-  final hrSd = List<double>.filled(nEpoch, 0);
-  final rmssd = List<double>.filled(nEpoch, double.nan);
-  final sdnn = List<double>.filled(nEpoch, double.nan);
+  final motion = List<double>.filled(rows, 0);
+  final hr = List<double>.filled(rows, double.nan);
+  final hrSd = List<double>.filled(rows, 0);
+  final rmssd = List<double>.filled(rows, double.nan);
   // REM autonomic features (P1): LF/HF from the RR spectrum + R(k) = rolling
   // mean |ΔIHR|. REM's signature at 1 Hz beat-timing is a SYMPATHETIC shift —
   // LF/HF rises, RR variability drops (low RMSSD), and instantaneous HR gets
   // "jittery" (elevated |ΔIHR|). The old REM rule leaned only on the RMSSD drop
   // and under-called REM; these two independent axes recover it (OR-combined
   // below), gated by atonia + an HR floor so a plain arousal is not miscalled.
-  final lfhf = List<double>.filled(nEpoch, double.nan);
-  final rk = List<double>.filled(nEpoch, double.nan);
+  final sdnn = List<double>.filled(rows, double.nan);
+  final lfhf = List<double>.filled(rows, double.nan);
+  final rk = List<double>.filled(rows, double.nan);
 
-  for (var e = 0; e < nEpoch; e++) {
+  for (var e = firstEpoch; e < lastEpoch; e++) {
+    final row = e - firstEpoch;
     final s = e * perEpoch, t = math.min(s + perEpoch, n);
     // motion = mean ENMO over the epoch, against THIS epoch's local reference.
-    final gRefE = gRefByEpoch[e];
+    final gRefE = gRefByEpoch[row];
     var ms = 0.0;
     for (var i = s; i < t; i++) {
       final d = mag[i] - gRefE;
       ms += d > 0 ? d : 0.0;
     }
-    motion[e] = ms / (t - s);
+    motion[row] = ms / (t - s);
     // hr mean/sd over valid (>0) seconds
     final hv = <double>[
       for (var i = s; i < t; i++)
         if (hr1hz[i] > 0) hr1hz[i]
     ];
-    if (hv.isNotEmpty) hr[e] = mean(hv)!;
-    if (hv.length >= 2) hrSd[e] = stddev(hv) ?? 0;
+    if (hv.isNotEmpty) hr[row] = mean(hv)!;
+    if (hv.length >= 2) hrSd[row] = stddev(hv) ?? 0;
     // rmssd over RR beats within a ±2.5-min window centred on the epoch
-    rmssd[e] = _windowRmssd(rrMs, rrTsMs, accel, s, t, epochSec);
-    sdnn[e] = _windowSdnn(rrMs, rrTsMs, accel, s, t, epochSec);
+    rmssd[row] = _windowRmssd(rrMs, rrTsMs, accel, s, t, epochSec);
+    sdnn[row] = _windowSdnn(rrMs, rrTsMs, accel, s, t, epochSec);
     // LF/HF + R(k) over a ±90-s RR window centred on the epoch.
     final rem = _windowRemFeatures(rrMs, rrTsMs, accel, s, t, epochSec);
-    if (rem.lfhf != null) lfhf[e] = rem.lfhf!;
-    if (rem.rk != null) rk[e] = rem.rk!;
+    if (rem.lfhf != null) lfhf[row] = rem.lfhf!;
+    if (rem.rk != null) rk[row] = rem.rk!;
   }
 
-  return classifyCardioEpochs(
-    CardioEpochFeatures(
-      motion: motion,
-      hr: hr,
-      hrSd: hrSd,
-      rmssd: rmssd,
-      lfhf: lfhf,
-      rk: rk,
-      sdnn: sdnn,
-    ),
-    epochSec: epochSec,
-    userProfile: profile,
-    remScoreCut: remScoreCut,
-    deepScoreCut: deepScoreCut,
+  return CardioEpochFeatures(
+    motion: motion,
+    hr: hr,
+    hrSd: hrSd,
+    rmssd: rmssd,
+    lfhf: lfhf,
+    rk: rk,
+    sdnn: sdnn,
   );
+}
+
+/// Cache-aware extraction. The key's context is intentionally the contiguous
+/// usable run supplied to this stager, not the caller's larger record: samples
+/// outside that run cannot influence [cardioEpochFeatures].
+CardioEpochFeatures _cachedCardioEpochFeatures(
+  List<double> hr1hz,
+  List<AccelSample> accel,
+  List<double> rrMs,
+  List<double> rrTsMs,
+  int epochSec,
+  int n,
+  double cadenceSec,
+  int perEpoch,
+  int firstEpoch,
+  int lastEpoch,
+  CardioRowCache cache,
+  List<int> runStarts,
+) {
+  final count = lastEpoch - firstEpoch;
+  final keys = List<CardioRowKey>.filled(
+      count, const CardioRowKey(0, 0, 0));
+  final values = List<CardioEpochRow?>.filled(count, null);
+  final missing = List<bool>.filled(count, false);
+  final gRefHalf = math.max(1, (300 / cadenceSec).round()) ~/ 2;
+  for (var e = firstEpoch; e < lastEpoch; e++) {
+    final row = e - firstEpoch;
+    final key = _cardioRowKey(
+        hr1hz, accel, rrMs, rrTsMs, epochSec, n, cadenceSec, perEpoch, e, gRefHalf, runStarts);
+    keys[row] = key;
+    final value = cache.lookup(key);
+    values[row] = value;
+    missing[row] = value == null;
+  }
+
+  // One recursive feature extraction per contiguous cold span. It keeps the
+  // old vectorized median path intact and avoids turning a changed handful of
+  // rows into a handful of Lomb–Scargle setup passes.
+  var row = 0;
+  while (row < count) {
+    if (!missing[row]) {
+      row++;
+      continue;
+    }
+    final first = row;
+    while (row < count && missing[row]) {
+      row++;
+    }
+    final features = cardioEpochFeatures(
+      hr1hz,
+      accel,
+      rrMs: rrMs,
+      rrTsMs: rrTsMs,
+      epochSec: epochSec,
+      runStarts: runStarts,
+      startEpoch: firstEpoch + first,
+      endEpoch: firstEpoch + row,
+    );
+    for (var i = first; i < row; i++) {
+      final f = i - first;
+      final value = CardioEpochRow(
+        features.motion[f],
+        features.hr[f],
+        features.hrSd[f],
+        features.rmssd[f],
+        features.lfhf[f],
+        features.rk[f],
+        features.sdnn[f],
+      );
+      values[i] = value;
+      cache.insert(keys[i], value);
+    }
+  }
+  return CardioEpochFeatures(
+    motion: [for (final value in values) value!.motion],
+    hr: [for (final value in values) value!.hr],
+    hrSd: [for (final value in values) value!.hrSd],
+    rmssd: [for (final value in values) value!.rmssd],
+    lfhf: [for (final value in values) value!.lfhf],
+    rk: [for (final value in values) value!.rk],
+    sdnn: [for (final value in values) value!.sdnn],
+  );
+}
+
+const int _fnvOffset64 = 0xcbf29ce484222325;
+const int _fnvPrime64 = 0x100000001b3;
+const int _u64Mask = (1 << 64) - 1;
+
+/// Exact-bit fingerprint of the data one row can observe. The clipped run
+/// length never enters a row as a global scalar: it only changes an epoch whose
+/// 300-s gravity reference window touches a run edge. The explicit clip
+/// distances below capture precisely that dependency while rows away from both
+/// edges survive a moved session boundary.
+CardioRowKey _cardioRowKey(
+  List<double> hr,
+  List<AccelSample> accel,
+  List<double> rr,
+  List<double> rrTs,
+  int epochSec,
+  int n,
+  double cadenceSec,
+  int perEpoch,
+  int epoch,
+  int gRefHalf,
+  List<int> runStarts,
+) {
+  var hash = _fnvOffset64;
+  // Byte-wise FNV-1a. Mixing a whole 64-bit word at a time lets two sign-bit
+  // flips cancel: flipping bit 63 survives every later multiply by the odd
+  // prime as the same flip, so two such changes undo each other.
+  void word(int value) {
+    var v = value & _u64Mask;
+    for (var i = 0; i < 8; i++) {
+      hash ^= v & 0xff;
+      hash = (hash * _fnvPrime64) & _u64Mask;
+      v >>>= 8;
+    }
+  }
+  void number(double value) {
+    _fpScratch.setFloat64(0, value, Endian.little);
+    word(_fpScratch.getUint64(0, Endian.little));
+  }
+
+  final s = epoch * perEpoch;
+  final t = math.min(s + perEpoch, n);
+  var runLo = 0, runHi = n;
+  for (final boundary in runStarts) {
+    if (boundary <= s) runLo = math.max(runLo, boundary);
+    if (boundary > s) runHi = math.min(runHi, boundary);
+  }
+  final lo = math.max(runLo, s - gRefHalf);
+  final hi = math.min(runHi, t + gRefHalf);
+  word(0x43415244494f32); // domain separator: CARDIO2 (byte-wise hash)
+  word(epochSec);
+  word(perEpoch);
+  number(cadenceSec);
+  // Only an actually clipped edge is length-sensitive. A stable marker for an
+  // unclipped side means shifting a far-away session edge preserves the row.
+  word(lo == runLo ? gRefHalf - (s - runLo) : -1);
+  word(hi == runHi ? t + gRefHalf - runHi : -1);
+  word(hi - lo);
+  for (var i = lo; i < hi; i++) {
+    final a = accel[i];
+    number(a.tsMs);
+    number(a.x);
+    number(a.y);
+    number(a.z);
+  }
+  word(t - s);
+  for (var i = s; i < t; i++) {
+    number(hr[i]);
+  }
+  // RR has no influence at all for an unpaired input, matching the feature
+  // extractor's early exit. Otherwise include every raw beat in the widest
+  // (±150 s), inclusive window; the ±90 s REM window is a subset.
+  if (rr.length != rrTs.length) {
+    word(0);
+  } else {
+    word(1);
+    final mid = (s + t) ~/ 2;
+    final centre = accel[mid].tsMs;
+    final low = centre - 150000.0, high = centre + 150000.0;
+    var a = 0, b = rrTs.length;
+    while (a < b) {
+      final m = (a + b) >> 1;
+      if (rrTs[m] < low) {
+        a = m + 1;
+      } else {
+        b = m;
+      }
+    }
+    var count = 0;
+    for (var i = a; i < rrTs.length && rrTs[i] <= high; i++) {
+      number(rrTs[i]);
+      number(rr[i]);
+      count++;
+    }
+    word(count);
+  }
+  return CardioRowKey((accel[s].tsMs / 1000.0).round(), epochSec, hash);
+}
+
+/// For each epoch, the [lo, hi) epoch range of the run it belongs to.
+({List<int> lo, List<int> hi}) _segmentOfEpoch(
+    List<int> segmentStarts, int nEpoch) {
+  final bounds = <int>{0, nEpoch};
+  for (final s in segmentStarts) {
+    if (s > 0 && s < nEpoch) bounds.add(s);
+  }
+  final sorted = bounds.toList()..sort();
+  final lo = List<int>.filled(nEpoch, 0);
+  final hi = List<int>.filled(nEpoch, nEpoch);
+  for (var b = 0; b + 1 < sorted.length; b++) {
+    for (var e = sorted[b]; e < sorted[b + 1]; e++) {
+      lo[e] = sorted[b];
+      hi[e] = sorted[b + 1];
+    }
+  }
+  return (lo: lo, hi: hi);
 }
 
 /// Per-epoch feature vectors — the ONLY thing the staging DECISION layer sees.
@@ -588,6 +915,86 @@ class CardioEpochFeatures {
       ].reduce(math.min);
 }
 
+const _emptyCardioFeatures = CardioEpochFeatures(
+  motion: <double>[],
+  hr: <double>[],
+  hrSd: <double>[],
+  rmssd: <double>[],
+  lfhf: <double>[],
+  rk: <double>[],
+  sdnn: <double>[],
+);
+
+/// The 1 g reference windows advance by an epoch, rather than one sample, and
+/// have an even length at the normal 1 Hz / 30 s grid. That is not the centred
+/// odd-width shape accepted by [slidingMedians], but it uses the same one
+/// sorted-window binary-insert/remove algorithm and percentile arithmetic.
+List<double> _epochGRefMedians(
+  List<double> mag,
+  int perEpoch,
+  int halfWin,
+  int firstEpoch,
+  int lastEpoch,
+) {
+  final rows = lastEpoch - firstEpoch;
+  if (rows == 0) return <double>[];
+
+  final n = mag.length;
+  var lo = math.max(0, firstEpoch * perEpoch - halfWin);
+  var hi = math.min(n, firstEpoch * perEpoch + perEpoch + halfWin);
+  final sorted = <double>[];
+  for (var i = lo; i < hi; i++) {
+    _insertEpochSorted(sorted, mag[i]);
+  }
+
+  final out = List<double>.filled(rows, 1.0);
+  for (var row = 0; row < rows; row++) {
+    out[row] = percentileSorted(sorted, 50) ?? 1.0;
+    if (row + 1 == rows) break;
+
+    final epoch = firstEpoch + row + 1;
+    final nextLo = math.max(0, epoch * perEpoch - halfWin);
+    final nextHi = math.min(n, epoch * perEpoch + perEpoch + halfWin);
+    while (lo < nextLo) {
+      _removeEpochSorted(sorted, mag[lo]);
+      lo++;
+    }
+    while (hi < nextHi) {
+      _insertEpochSorted(sorted, mag[hi]);
+      hi++;
+    }
+  }
+  return out;
+}
+
+void _insertEpochSorted(List<double> sorted, double value) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = lo + (hi - lo) ~/ 2;
+    if (sorted[mid].compareTo(value) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  sorted.insert(lo, value);
+}
+
+void _removeEpochSorted(List<double> sorted, double value) {
+  var lo = 0;
+  var hi = sorted.length;
+  while (lo < hi) {
+    final mid = lo + (hi - lo) ~/ 2;
+    if (sorted[mid].compareTo(value) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  sorted.removeAt(lo);
+}
+
 /// The staging DECISION layer: per-epoch features → stages + deep flags.
 ///
 /// Extracted from [cardioStager] verbatim (no behavioural change) so the rules
@@ -597,9 +1004,22 @@ class CardioEpochFeatures {
 /// [remScoreCut] / [deepScoreCut] default to the shipped constants and exist so
 /// a calibration harness can sweep them on a DEVELOPMENT split and report the
 /// held-out result. Production callers should not pass them.
+///
+/// [segmentStarts] epoch indices where a new contiguous recording run begins.
+/// The night baselines (motion median/MAD, the local HR median and arousal cut,
+/// the robust-z scales) are taken across ALL runs, because a run is not a
+/// night: a short run that holds only an awakening would otherwise be judged
+/// against its own awake HR, never reach its own arousal cut, and fall through
+/// to NREM end to end. Everything that assumes two epochs are adjacent in time
+/// (the previous-epoch big-move test, the mode filter, Webster continuity,
+/// consolidation, the short-deep merge) stays inside one run, so nothing is
+/// bridged across time nobody recorded.
 CardioStagerResult classifyCardioEpochs(
   CardioEpochFeatures f, {
   int epochSec = _epochSec,
+  int? startTsSec,
+  int? endTsSec,
+  List<int> segmentStarts = const [],
   SleepUserProfile? userProfile,
   double remScoreCut = _remScoreCut,
   double deepScoreCut = _deepScoreCut,
@@ -630,6 +1050,7 @@ CardioStagerResult classifyCardioEpochs(
   final lfhf = f.lfhf;
   final rk = f.rk;
   final sdnn = f.sdnn;
+  final segOf = _segmentOfEpoch(segmentStarts, nEpoch);
 
   // ── night baselines (from the LOW-MOTION epochs — the actual sleep) ────────
   // motMed/motMad stay WHOLE-NIGHT scalars: `motion` is now computed against a
@@ -748,9 +1169,31 @@ CardioStagerResult classifyCardioEpochs(
   }
   // Blend the per-epoch LOCAL HR gates toward the sleeper's rolling profile.
   if (profile != null && _pw > 0) {
+    // The profile may make wake HARDER to score than tonight's own baseline,
+    // never EASIER. Blending the arousal gate as an absolute bpm toward the
+    // sleeper's usual level dragged it down to that level: a night whose HR sat
+    // 15 bpm above the usual for hours (late meal, alcohol, a warm room) while
+    // the wrist was dead still read as one long wake block, i.e. the sleep-onset
+    // transient described above came back through the profile. So the gate is
+    // the highest of (a) tonight's own unprofiled gate, the floor, (b) the old
+    // absolute blend, which only ever delays wake when the profile sits above
+    // tonight, and (c) tonight's own median plus a lift blended toward the
+    // profile's (arousal minus sleeping median), the part of the profile that
+    // personalises sensitivity.
+    final profLift = (profile.hrArousal != null && profile.hrSleepMedian != null)
+        ? profile.hrArousal! - profile.hrSleepMedian!
+        : null;
     for (var e = 0; e < nEpoch; e++) {
-      hrMedLocal[e] = blendP(hrMedLocal[e], profile.hrSleepMedian);
-      hrArousalLocal[e] = blendP(hrArousalLocal[e], profile.hrArousal);
+      final floor = hrArousalLocal[e];
+      final localMed = hrMedLocal[e];
+      final localLift = floor - localMed;
+      var gate = blendP(floor, profile.hrArousal);
+      if (profLift != null && profLift > 0) {
+        final lifted = localMed + blendP(localLift, profLift);
+        if (lifted > gate) gate = lifted;
+      }
+      hrArousalLocal[e] = gate > floor ? gate : floor;
+      hrMedLocal[e] = blendP(localMed, profile.hrSleepMedian);
       hrP25Local[e] = blendP(hrP25Local[e], profile.hrFloorP25);
     }
   }
@@ -801,9 +1244,55 @@ CardioStagerResult classifyCardioEpochs(
   // ── classify ───────────────────────────────────────────────────────────────
   final stages = List<SleepStage>.filled(nEpoch, SleepStage.wake);
   final deepFlag = List<bool>.filled(nEpoch, false);
+  // Evidence only: recorded for stageMinuteRanges, never read back here, so
+  // the labels below are unchanged by keeping them.
+  final remScores = List<double?>.filled(nEpoch, null);
+  final deepScores = List<double?>.filled(nEpoch, null);
+  // WAKE candidates first, so a run that rests on heart rate alone can be
+  // judged as a run. Wrist scoring from movement (Cole-Kripke, Webster) calls
+  // immobility sleep, and an HR rise on a wrist that never moves is how REM and
+  // brief arousals look, not waking.
+  final wakeCand = List<bool>.filled(nEpoch, false);
   for (var e = 0; e < nEpoch; e++) {
-    final hrMed = hrMedLocal[e];
-    final hrArousal = hrArousalLocal[e];
+    final hrUp = !hr[e].isNaN && hr[e] >= hrArousalLocal[e];
+    final bigPrev = e > segOf.lo[e] && bigMove(e - 1);
+    final bigMoveWake =
+        bigMove(e) && ((!hr[e].isNaN && hr[e] >= hrMedLocal[e]) || bigPrev);
+    wakeCand[e] = hrUp || bigMoveWake;
+  }
+  // Without usable motion nothing can corroborate: keep the HR-led labels.
+  // Runs and the movement search stay inside one recording segment: pooled
+  // segments sit side by side in these arrays, hours apart in real time.
+  if (cardioWakeNeedsMotion && motUsable) {
+    var a = 0;
+    while (a < nEpoch) {
+      if (!wakeCand[a]) {
+        a++;
+        continue;
+      }
+      final segLo = segOf.lo[a], segHi = segOf.hi[a]; // hi is exclusive
+      var b = a;
+      while (b + 1 < segHi && wakeCand[b + 1]) {
+        b++;
+      }
+      var moved = false;
+      for (var k = math.max(segLo, a - _wakeMoveMarginEpochs);
+          k <= math.min(segHi - 1, b + _wakeMoveMarginEpochs);
+          k++) {
+        if (bigMove(k)) {
+          moved = true;
+          break;
+        }
+      }
+      if (!moved) {
+        for (var k = a; k <= b; k++) {
+          wakeCand[k] = false;
+        }
+      }
+      a = b + 1;
+    }
+  }
+  for (var e = 0; e < nEpoch; e++) {
     // WAKE is autonomic-led: HR risen to/above the arousal threshold, OR a big
     // movement that ALSO carries some HR lift (truly up), OR sustained big
     // movement. Movement at sleeping HR = repositioning, NOT wake.
@@ -816,11 +1305,7 @@ CardioStagerResult classifyCardioEpochs(
     // made where the numbers are: `segmentSleep` labels a second with no HR
     // within half an epoch 'unobserved' and keeps it out of TST, WASO and the
     // efficiency denominator.
-    final hrUp = !hr[e].isNaN && hr[e] >= hrArousal;
-    final bigPrev = e > 0 && bigMove(e - 1);
-    final bigMoveWake =
-        bigMove(e) && ((!hr[e].isNaN && hr[e] >= hrMed) || bigPrev);
-    if (hrUp || bigMoveWake) {
+    if (wakeCand[e]) {
       stages[e] = SleepStage.wake;
       continue;
     }
@@ -888,6 +1373,8 @@ CardioStagerResult classifyCardioEpochs(
       (sdnnZ, -_wDeepSdnn),
       (lfhfZ, -_wDeepLfhf),
     ]);
+    remScores[e] = remScore;
+    deepScores[e] = deepScore;
 
     // Atonia and the HR floor are RETAINED as gates, not folded into the score:
     // they are not weak evidence for REM, they are preconditions. A large
@@ -909,9 +1396,14 @@ CardioStagerResult classifyCardioEpochs(
   // A 3-epoch categorical median (mode) filter first, to drop isolated
   // single-epoch label flips (e.g. a lone REM/deep spike inside a stable run)
   // before the continuity/consolidation stages act on min bouts.
-  _modeFilterStages(stages);
-  _websterRescore(stages, epochSec);
-  final sm = consolidateSleepStages(stages, epochSec);
+  // Per run — see [segmentStarts]. With a single run this is the whole night.
+  final sm = <SleepStage>[];
+  for (var lo = 0; lo < nEpoch; lo = segOf.hi[lo]) {
+    final part = stages.sublist(lo, segOf.hi[lo]);
+    _modeFilterStages(part);
+    _websterRescore(part, epochSec);
+    sm.addAll(consolidateSleepStages(part, epochSec));
+  }
   // Keep deepFlag in lockstep with the FINAL consolidated stage: the mode filter,
   // Webster rescore, and consolidation can move a deep-flagged NREM epoch to REM
   // or Wake. Clear the flag there so no epoch is ever reported deep while its
@@ -920,7 +1412,12 @@ CardioStagerResult classifyCardioEpochs(
   for (var e = 0; e < deepFlag.length && e < sm.length; e++) {
     if (deepFlag[e] && sm[e] != SleepStage.nrem) deepFlag[e] = false;
   }
-  _mergeShortDeep(deepFlag, sm, epochSec);
+  for (var lo = 0; lo < nEpoch; lo = segOf.hi[lo]) {
+    final hi = segOf.hi[lo];
+    final part = deepFlag.sublist(lo, hi);
+    _mergeShortDeep(part, sm.sublist(lo, hi), epochSec);
+    deepFlag.setRange(lo, hi, part);
+  }
 
   // ── record this night's baselines for the rolling per-user profile (P2) ─────
   // Only when the edge armed recording AND the staged span is a real sleep
@@ -929,6 +1426,8 @@ CardioStagerResult classifyCardioEpochs(
     final hrSleepMed = median(sleepHr);
     _cardioObservations.add(SleepNightObservation(
       epochs: nEpoch,
+      startTsSec: startTsSec,
+      endTsSec: endTsSec,
       hrFloorP5: percentile(sleepHr, 5),
       hrFloorP25: percentile(sleepHr, 25),
       hrSleepMedian: hrSleepMed,
@@ -936,8 +1435,12 @@ CardioStagerResult classifyCardioEpochs(
           (hrSleepMed ?? hrMedGlobal) + math.max(6.0, stddev(sleepHr) ?? 6.0),
       rmssdMed: rmssdMed,
       rmssdMad: mad(sleepRmssd),
-      enmoStillCut: motMed + 1.5 * motMad,
-      enmoMoveCut: motMed + 5.0 * motMad,
+      // A MAD-0 night abstained from the motion axis above; its cuts would be
+      // the same degenerate ~0 g threshold, and folding that into the profile
+      // drags later nights' big-move bar toward 0 so ordinary repositioning
+      // reads as WAKE. No measurement ⇒ null ⇒ the fold leaves the axis alone.
+      enmoStillCut: motUsable ? motMed + 1.5 * motMad : null,
+      enmoMoveCut: motUsable ? motMed + 5.0 * motMad : null,
       lfhfMed: median(sleepLfhf),
       rkMed: median(sleepRk),
     ));
@@ -981,6 +1484,9 @@ CardioStagerResult classifyCardioEpochs(
     ),
     deepFlag,
     conf,
+    remScores: remScores,
+    deepScores: deepScores,
+    hrCovered: [for (var e = 0; e < nEpoch; e++) !hr[e].isNaN],
   );
 }
 
@@ -1013,18 +1519,27 @@ CardioStagerResult _abstain(int epochSec) => CardioStagerResult(
       0,
     );
 
+final ByteData _fpScratch = ByteData(8);
+
 /// RMSSD (ms) of cleaned RR beats whose absolute time falls within a ±2.5-min
 /// window centred on epoch [s,t). Returns NaN when too few clean beats.
 double _windowRmssd(List<double> rrMs, List<double> rrTsMs,
     List<AccelSample> accel, int s, int t, int epochSec) {
-  final beats = _cleanBeatsInWindow(rrMs, rrTsMs, accel, s, t).beats;
+  final win = _cleanBeatsInWindow(rrMs, rrTsMs, accel, s, t);
+  final beats = win.beats;
   if (beats.length < 5) return double.nan;
   var ss = 0.0;
+  var pairs = 0;
   for (var i = 1; i < beats.length; i++) {
+    if (win.seam[i]) continue;
     final d = beats[i] - beats[i - 1];
     ss += d * d;
+    pairs++;
   }
-  return math.sqrt(ss / (beats.length - 1));
+  // Gate on the successive pairs actually averaged, not the beat count: a
+  // window fragmented by holes/rejected beats can hold 5+ beats yet only one
+  // contiguous pair. 4 pairs = what the 5-beat gate meant before seams.
+  return pairs >= 4 ? math.sqrt(ss / pairs) : double.nan;
 }
 
 /// SDNN (ms) of cleaned RR beats over the SAME ±2.5-min window as
@@ -1055,7 +1570,13 @@ double _windowSdnn(List<double> rrMs, List<double> rrTsMs,
 /// [_windowRemFeatures] passes a DIFFERENT [halfWinMs] on purpose (±90 s, not
 /// ±2.5 min): its LF/HF grid and its `beats.length` abstain gate are specified
 /// against that shorter window. Do not hand it the default list.
-({List<double> beats, List<double> tsSec}) _cleanBeatsInWindow(
+///
+/// `seam[k]` is true when beat k is NOT the true successor of beat k-1: a beat
+/// was rejected between them, or the RR stream has a hole there. Anything that
+/// differences successive beats must skip seam pairs, or each rejected beat and
+/// each dropout manufactures one big jump (same defect hrv_time.dart's runs
+/// fix). Tolerance is `v + 1000` because [rrTsMs] is whole-second quantized.
+({List<double> beats, List<double> tsSec, List<bool> seam}) _cleanBeatsInWindow(
   List<double> rrMs,
   List<double> rrTsMs,
   List<AccelSample> accel,
@@ -1063,7 +1584,7 @@ double _windowSdnn(List<double> rrMs, List<double> rrTsMs,
   int t, {
   int halfWinMs = 150 * 1000,
 }) {
-  const empty = (beats: <double>[], tsSec: <double>[]);
+  const empty = (beats: <double>[], tsSec: <double>[], seam: <bool>[]);
   if (rrMs.isEmpty || rrTsMs.length != rrMs.length) return empty;
   final mid = (s + t) ~/ 2;
   if (mid >= accel.length) return empty;
@@ -1079,13 +1600,13 @@ double _windowSdnn(List<double> rrMs, List<double> rrTsMs,
 /// trailing windows through the SAME gate (300-2000 ms, successive jump
 /// <= 200 ms) instead of a second copy. [rrTsMs] must be non-decreasing and the
 /// same length as [rrMs]; an empty or mismatched pair yields no beats.
-({List<double> beats, List<double> tsSec}) cleanRrBeatsBetween(
+({List<double> beats, List<double> tsSec, List<bool> seam}) cleanRrBeatsBetween(
   List<double> rrMs,
   List<double> rrTsMs,
   double loMs,
   double hiMs,
 ) {
-  const empty = (beats: <double>[], tsSec: <double>[]);
+  const empty = (beats: <double>[], tsSec: <double>[], seam: <bool>[]);
   if (rrMs.isEmpty || rrTsMs.length != rrMs.length) return empty;
   final lo = loMs, hi = hiMs;
   // [rrTsMs] is ascending, so lower-bound into it and stop at the far edge
@@ -1106,20 +1627,27 @@ double _windowSdnn(List<double> rrMs, List<double> rrTsMs,
   }
   final beats = <double>[];
   final tsSec = <double>[];
+  final seam = <bool>[];
   double? prev;
+  var broken = true;
   for (var i = a; i < rrMs.length; i++) {
     final ts = rrTsMs[i];
     if (ts > hi) break;
     final v = rrMs[i];
+    if (i > a && ts - rrTsMs[i - 1] > v + 1000) broken = true;
     if (v < _rrMin || v > _rrMax) {
       prev = null;
+      broken = true;
       continue;
     }
     if (prev != null && (v - prev).abs() > _rrMaxStep) {
       prev = v;
+      broken = true;
       continue;
     }
     beats.add(v);
+    seam.add(broken);
+    broken = false;
     // Rebase to the window start (lo), NOT absolute epoch ms. Lomb–Scargle is
     // time-shift invariant (the τ phase reference cancels any offset), so the
     // LF/HF output is unchanged — but this keeps beat times in [0, 180] s
@@ -1131,7 +1659,7 @@ double _windowSdnn(List<double> rrMs, List<double> rrTsMs,
     tsSec.add((ts - lo) / 1000.0);
     prev = v;
   }
-  return (beats: beats, tsSec: tsSec);
+  return (beats: beats, tsSec: tsSec, seam: seam);
 }
 
 /// [_cleanBeatsInWindow]'s beats, exposed so the window-edge regression test
@@ -1147,14 +1675,52 @@ List<double> cleanBeatsInWindowForTest(
 }) =>
     _cleanBeatsInWindow(rrMs, rrTsMs, accel, s, t, halfWinMs: halfWinMs).beats;
 
-/// Webster sleep-continuity rescore: brief wake bouts flanked by enough sleep
-/// are re-labelled sleep (NREM). This is the published actigraphy step that
-/// prevents normal in-sleep repositioning from inflating WASO.
+/// The successive differences (ms) [_windowRmssd] and R(k) actually take over
+/// [_cleanBeatsInWindow]'s beats, seams skipped. Test hook only.
+List<double> cleanBeatDiffsInWindowForTest(
+  List<double> rrMs,
+  List<double> rrTsMs,
+  List<AccelSample> accel,
+  int s,
+  int t, {
+  int halfWinMs = 150 * 1000,
+}) {
+  final w = _cleanBeatsInWindow(rrMs, rrTsMs, accel, s, t, halfWinMs: halfWinMs);
+  return [
+    for (var k = 1; k < w.beats.length; k++)
+      if (!w.seam[k]) w.beats[k] - w.beats[k - 1]
+  ];
+}
+
+/// [_windowRmssd] and the R(k) half of [_windowRemFeatures]. Test hook only.
+({double rmssd, double? rk}) windowRmssdRkForTest(List<double> rrMs,
+        List<double> rrTsMs, List<AccelSample> accel, int s, int t) =>
+    (
+      rmssd: _windowRmssd(rrMs, rrTsMs, accel, s, t, _epochSec),
+      rk: _windowRemFeatures(rrMs, rrTsMs, accel, s, t, _epochSec).rk,
+    );
+
+/// Arousal-bridging continuity smoother: brief wake bouts flanked by enough
+/// sleep are re-labelled sleep (NREM), so in-sleep repositioning that the
+/// HR/motion wake spine over-calls does not inflate WASO.
+///
+/// This is NOT Webster's rescore and is not a published method. Webster et
+/// al. 1982 / Cole et al. 1992 run the other way: after >=4/10/15 min of
+/// scored WAKE the next 1/3/4 min of SLEEP become wake, and a sleep bout of
+/// <=6 (<=10) min with >=10 (>=20) min of wake on both sides becomes wake. Their
+/// pass only ever removes sleep; this one only ever adds it, borrowing the
+/// same minute values as its bounds. It is a deliberate bias toward TST: each
+/// rule row can hide a genuine awakening of up to that row's length.
+///
+/// Context is the LONGER of the two flanking sleep runs, not both. Requiring
+/// both sides was measured: on the Apple-Watch-labelled real night
+/// (real_night_cardio_stager_test, reference wake = 3 min) it raised wake from
+/// 26.0 to 41.5 min, i.e. the one-sided context is absorbing over-called wake
+/// on real data, not erasing real awakenings there.
 ///
 /// The flanking-sleep CONTEXT is measured against an immutable SNAPSHOT of the
-/// hypnogram taken before the pass — Webster's rule scores each wake bout
-/// against the ORIGINAL surrounding sleep (Webster et al. 1982; Cole et al.
-/// 1992), not against sleep this same pass just manufactured. Reading the list
+/// hypnogram taken before the pass, not against sleep this same pass just
+/// manufactured. Reading the list
 /// being mutated let every bridged bout count as context for the next one, so
 /// bridging CASCADED: a fragmented night of short sleep bouts separated by long
 /// wake bouts collapsed into one continuous sleep block (WASO 0, efficiency
@@ -1195,9 +1761,10 @@ void _websterRescore(List<SleepStage> sm, int epochSec) {
     return c;
   }
 
-  // Context (min sleep flanking) → max bridgeable wake (min). THE PUBLISHED
-  // TABLE, unmodified: Webster et al. 1982 / Cole et al. 1992 rescoring rules —
-  // 4 min of sleep bridges ≤1 min of wake, 10 bridges ≤3, 15 bridges ≤4.
+  // Context (min sleep flanking) → max bridgeable wake (min). The minute values
+  // are Webster et al. 1982 / Cole et al. 1992's; the direction is not (see the
+  // doc comment) — 4 min of sleep bridges ≤1 min of wake, 10 bridges ≤3, 15
+  // bridges ≤4.
   //
   // This used to run [15→10], [10→5], [4→2] — 2.5x the published bridge — on
   // the argument that the van Hees window had already certified the span as the
@@ -1250,30 +1817,31 @@ void _websterRescore(List<SleepStage> sm, int epochSec) {
   // one; see [_cleanBeatsInWindow].
   final win =
       _cleanBeatsInWindow(rrMs, rrTsMs, accel, s, t, halfWinMs: 90 * 1000);
-  return remFeaturesFromBeats(win.beats, win.tsSec);
+  return remFeaturesFromBeats(win.beats, win.tsSec, win.seam);
 }
 
 /// LF/HF and R(k) from already-gated beats ([beats] in ms, [beatTsSec] their
-/// times in seconds, any common origin). The numeric half of
-/// [_windowRemFeatures], shared with [CausalStager]; nulls when fewer than 16
-/// beats (the spectral stability gate).
+/// times in seconds, any common origin, [seam] as [cleanRrBeatsBetween] marks
+/// it). The numeric half of [_windowRemFeatures], shared with [CausalStager];
+/// nulls when fewer than 16 beats (the spectral stability gate).
 ({double? lfhf, double? rk}) remFeaturesFromBeats(
-    List<double> beats, List<double> beatTsSec) {
+    List<double> beats, List<double> beatTsSec, List<bool> seam) {
   if (beats.length < 16)
     return (lfhf: null, rk: null); // spectral stability gate
   // R(k): mean absolute successive difference of instantaneous HR (bpm).
   var rkSum = 0.0;
   var rkCnt = 0;
   double? prevIhr;
-  for (final v in beats) {
-    final ihr = 60000.0 / v;
-    if (prevIhr != null) {
+  for (var k = 0; k < beats.length; k++) {
+    final ihr = 60000.0 / beats[k];
+    if (prevIhr != null && !seam[k]) {
       rkSum += (ihr - prevIhr).abs();
       rkCnt++;
     }
     prevIhr = ihr;
   }
-  final rk = rkCnt > 0 ? rkSum / rkCnt : null;
+  // Same floor the 16-beat gate implied before seams were skipped: 15 pairs.
+  final rk = rkCnt >= 15 ? rkSum / rkCnt : null;
   // LF/HF via Lomb–Scargle on native beat times.
   double? lfhf;
   final spanSec = beatTsSec.last - beatTsSec.first;
